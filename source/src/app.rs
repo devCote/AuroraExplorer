@@ -1,0 +1,756 @@
+use crate::music::{Music,Action as MusicAction,WM_MUSIC_DATA,MUSIC_TIMER};
+use aurora_explorer::{is_audio,archive,Entry};
+use crate::{gallery::{Gallery,Grid,WM_GALLERY},win::*,text_view::TextView,video::{Video,Surface,WM_VIDEO_ERROR,WM_VIDEO_TOGGLE,WM_VIDEO_EVENT,WM_VIDEO_SEEK_ERROR,WM_VIDEO_UI_TICK,WM_VIDEO_UI_SEEK}};
+use aurora_explorer::{Pane,Column,human_size,valid_name,TextPage,read_text_page,is_image,is_text,is_video,adjacent_image};
+use std::{cell::RefCell,fs,path::{Path,PathBuf},ptr::{null,null_mut},sync::{Arc,Condvar,Mutex,mpsc},thread};
+const BG:u32=0x0e0e0e;const PANEL:u32=0x0e0e0e;const LINE:u32=0x242424;const TXT:u32=0xe6e6e6;const DIM:u32=0x9a9a9a;const CYAN:u32=0x67e8f9;const SEL:u32=0x1c3c44;const SEL_TXT:u32=TXT;const ROW:i32=30;const HEADER:i32=36;const TAB_H:i32=34;
+const LIST_FONT_DEFAULT:i32=17;
+const LIST_FONT_MIN:i32=13;
+const LIST_FONT_MAX:i32=25;
+fn list_font_step(size:i32,delta:i32)->i32{size.saturating_add(delta).clamp(LIST_FONT_MIN,LIST_FONT_MAX)}
+// Win32 VK_OEM_PLUS/MINUS and VK_ADD/SUBTRACT (numeric keypad).
+fn list_font_shortcut(k:u32,ctrl:bool,shift:bool,alt:bool,file_pane:bool)->Option<i32>{
+    if !ctrl||alt||!file_pane{return None;}
+    match k{0xbb|0x6b=>Some(1),0xbd|0x6d if !shift=>Some(-1),_=>None}
+}
+fn list_font_pref_path()->Option<PathBuf>{std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("AuroraExplorer").join("explorer-font-size.txt"))}
+fn parse_list_font(s:&str)->Option<i32>{let n=s.trim().parse::<i32>().ok()?;(LIST_FONT_MIN..=LIST_FONT_MAX).contains(&n).then_some(n)}
+fn load_list_font()->i32{list_font_pref_path().and_then(|p|fs::read_to_string(p).ok()).and_then(|s|parse_list_font(&s)).unwrap_or(LIST_FONT_DEFAULT)}
+fn write_list_font(path:&Path,size:i32)->std::io::Result<()>{
+    use std::io::Write;
+    let parent=path.parent().ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"Missing font settings directory"))?;
+    fs::create_dir_all(parent)?;
+    let tmp=path.with_extension(format!("{}.tmp",std::process::id()));
+    let result=(||{let mut out=fs::File::create(&tmp)?;writeln!(out,"{}",size)?;out.sync_all()?;drop(out);fs::rename(&tmp,path)})();
+    if result.is_err(){let _=fs::remove_file(&tmp);}result
+}
+// Only local fixed C/D root bookmarks are annotated. Never query network drives.
+#[link(name="kernel32")]
+extern "system" {
+    fn GetDriveTypeW(root:*const u16)->u32;
+    fn GetDiskFreeSpaceExW(root:*const u16,available:*mut u64,total:*mut u64,free:*mut u64)->i32;
+}
+fn disk_slot(path:&Path)->Option<usize>{
+    let path=path.to_str()?;
+    if path.eq_ignore_ascii_case("C:\\"){Some(0)}else if path.eq_ignore_ascii_case("D:\\"){Some(1)}else{None}
+}
+struct DiskUsage{total:u64,free:u64,label:String}
+impl DiskUsage{
+    fn new(total:u64,free:u64)->Option<Self>{
+        if total==0{return None;}
+        let free=free.min(total);
+        let gib=1u64<<30;
+        let rounded=|bytes:u64|bytes/gib+if bytes%gib>=gib/2{1}else{0};
+        Some(Self{total,free,label:format!("{}/{} GiB",rounded(free),rounded(total))})
+    }
+    fn used_width(&self,width:i32)->i32{
+        ((u128::from(self.total-self.free)*width.max(0) as u128+u128::from(self.total)/2)/u128::from(self.total)) as i32
+    }
+}
+fn read_disk(slot:usize)->Option<DiskUsage>{
+    let root=wide(if slot==0{"C:\\"}else{"D:\\"});
+    let(mut total,mut available)=(0u64,0u64);
+    unsafe{
+        if GetDriveTypeW(root.as_ptr())!=3{return None;}
+        if GetDiskFreeSpaceExW(root.as_ptr(),&mut available,&mut total,null_mut())==0{return None;}
+    }
+    DiskUsage::new(total,available)
+}
+// Root drives use pinned rows; the ordinary list scrolls independently above them.
+struct BookmarkRows{top:i32,row:i32,normal_count:usize,normal_rows:usize,disk_top:i32,disk_rows:usize}
+fn normal_bookmarks(items:&[(String,PathBuf)])->impl Iterator<Item=usize>+'_ {
+    items.iter().enumerate().filter(|(_,(_,p))|disk_slot(p).is_none()).map(|(i,_)|i)
+}
+fn disk_bookmarks(items:&[(String,PathBuf)])->impl Iterator<Item=usize>+'_ {
+    items.iter().enumerate().filter(|(_,(_,p))|disk_slot(p).is_some()).map(|(i,_)|i)
+}
+impl BookmarkRows{
+    fn new(l:&Layout,items:&[(String,PathBuf)])->Self{
+        let top=l.side.top+l.u(HEADER);let row=l.u(ROW).max(1);
+        let bottom=(l.side.bottom-l.u(5)).max(top);
+        let disk_rows=disk_bookmarks(items).count().min(((bottom-top)/row)as usize);
+        let disk_top=bottom-disk_rows as i32*row;
+        let normal_bottom=if disk_rows>0{(disk_top-l.u(7)).max(top)}else{bottom};
+        Self{top,row,normal_count:normal_bookmarks(items).count(),normal_rows:((normal_bottom-top)/row)as usize,disk_top,disk_rows}
+    }
+    fn max_scroll(&self)->usize{self.normal_count.saturating_sub(self.normal_rows)}
+    fn visible<'a>(&'a self,items:&'a [(String,PathBuf)],scroll:usize)->impl Iterator<Item=(usize,i32,bool)>+'a{
+        normal_bookmarks(items).skip(scroll.min(self.max_scroll())).take(self.normal_rows).enumerate().map(move |(n,i)|(i,self.top+n as i32*self.row,false))
+            .chain(disk_bookmarks(items).take(self.disk_rows).enumerate().map(move |(n,i)|(i,self.disk_top+n as i32*self.row,true)))
+    }
+    fn hit(&self,l:&Layout,items:&[(String,PathBuf)],scroll:usize,p:Point)->Option<usize>{
+        if !l.side.has(p.x,p.y){return None;}
+        self.visible(items,scroll).find(|&(_,y,_)|p.y>=y&&p.y<y+self.row).map(|(i,_,_)|i)
+    }
+}
+fn disk_meter_rects(l:&Layout,y:i32)->(Rect,Rect,Rect){
+    let x=l.side.left+l.u(42);let right=l.side.right-l.u(7);
+    (Rect::new(l.side.left+l.u(9),y,x-l.side.left-l.u(9),l.u(ROW)),
+     Rect::new(x,y+l.u(2),right-x,l.u(19)),
+     Rect::new(x,y+l.u(23),right-x,l.u(4).max(1)))
+}
+#[cfg(test)]mod disk_bookmark_tests{
+    use super::*;
+    #[test]fn root_and_capacity(){
+        assert_eq!(disk_slot(Path::new("C:\\")),Some(0));
+        assert_eq!(disk_slot(Path::new("d:\\")),Some(1));
+        for p in ["C:\\Windows","D:\\Music","E:\\","C:","\\\\server\\share\\"]{assert_eq!(disk_slot(Path::new(p)),None);}
+        assert!(DiskUsage::new(0,0).is_none());
+        let g=1u64<<30;let v=DiskUsage::new(1000*g,250*g).unwrap();
+        assert_eq!(v.label,"250/1000 GiB");assert_eq!(v.used_width(100),75);
+        assert_eq!(DiskUsage::new(g,0).unwrap().used_width(99),99);
+        assert_eq!(DiskUsage::new(g,2*g).unwrap().used_width(99),0);
+        assert_eq!(DiskUsage::new(u64::MAX,0).unwrap().used_width(100),100);
+        println!("BOOKMARK DISK CAPACITY PASS");
+    }
+    #[test]fn meter_geometry(){
+        for dpi in [96,120,144,168,192,240,288]{
+            let u=|n:i32|(n*dpi+48)/96;
+            let l=Layout{side:Rect::new(5,40,u(125),u(600)),left:Rect::default(),right:Rect::default(),tabs:Rect::default(),scale:dpi,hscroll:[false;2],list_font_size:LIST_FONT_DEFAULT};
+            let y=l.side.top+u(HEADER);let(name,label,bar)=disk_meter_rects(&l,y);
+            assert!(name.right<=label.left&&label.bottom<=bar.top&&bar.bottom<=y+u(ROW));
+            assert!(label.right<=l.side.right&&bar.right<=l.side.right&&bar.w()>0);
+        }
+        println!("BOOKMARK DISK METER GEOMETRY PASS");
+    }
+    #[test]fn pinned_disk_rows(){
+        let items:Vec<(String,PathBuf)>=["Home","C:\\","Downloads","D:\\","Music","Projects"].iter().map(|n|((*n).to_owned(),PathBuf::from(*n))).collect();
+        for dpi in [96,120,144,192,288]{
+            let u=|n:i32|(n*dpi+48)/96;
+            for height in 0..=700{
+                let l=Layout{side:Rect::new(5,40,u(156),u(height)),left:Rect::default(),right:Rect::default(),tabs:Rect::default(),scale:dpi,hscroll:[false;2],list_font_size:LIST_FONT_DEFAULT};
+                let rows=BookmarkRows::new(&l,&items);
+                for scroll in 0..=6{
+                    let visible:Vec<_>=rows.visible(&items,scroll).collect();
+                    for &(index,y,disk) in &visible{
+                        assert!(y>=rows.top&&y+rows.row<=l.side.bottom);
+                        assert_eq!(rows.hit(&l,&items,scroll,Point{x:l.side.left+1,y}),Some(index));
+                        assert_eq!(disk,matches!(index,1|3));
+                        if disk{assert_eq!(y,rows.disk_top+if index==1{0}else{rows.row});}
+                    }
+                    for pair in visible.windows(2){assert!(pair[0].1+rows.row<=pair[1].1);}
+                    if rows.disk_rows>0&&rows.disk_top>rows.top{assert_eq!(rows.hit(&l,&items,scroll,Point{x:l.side.left+1,y:rows.disk_top-1}),None);}
+                }
+            }
+        }
+        assert_eq!(normal_bookmarks(&items).chain(disk_bookmarks(&items)).collect::<Vec<_>>(),vec![0,2,4,5,1,3]);
+        println!("PINNED BOOKMARK DISK ROWS PASS");
+    }
+    #[test]fn windows_capacity_query(){
+        // Query only when the root is a local fixed volume, and do not require D: to exist.
+        for (slot,name) in [(0,"C:\\"),(1,"D:\\")]{
+            if unsafe{GetDriveTypeW(wide(name).as_ptr())}==3{
+                let d=read_disk(slot).expect("Fixed volume capacity query failed");
+                assert!(d.total>0&&d.free<=d.total);
+            }
+        }
+        println!("BOOKMARK WINDOWS DISK QUERY PASS");
+    }
+}
+const WM_PREVIEW:u32=0x8001;
+const WM_ARCHIVE_COPY:u32=0x80af;
+thread_local!{static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+struct Listing{entries:Vec<Entry>,truncated:bool}
+struct Preview{generation:u64,path:PathBuf,materialized:Option<PathBuf>,bmp:H,page:Option<TextPage>,listing:Option<Listing>,error:Option<String>}
+fn list_preview(path:&Path)->std::io::Result<Listing>{
+ let mut entries:Vec<Entry>=if path.is_dir(){fs::read_dir(path)?.filter_map(Result::ok).filter_map(|e|Entry::read(e.path()).ok()).take(513).collect()}else{archive::list(path)?};
+ entries.sort_by(|a,b|b.dir.cmp(&a.dir).then_with(||a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(||a.name.cmp(&b.name)));
+ let truncated=entries.len()>512;entries.truncate(512);Ok(Listing{entries,truncated})
+}
+impl Drop for Preview{fn drop(&mut self){if self.bmp!=0{unsafe{DeleteObject(self.bmp);}}}}
+struct Worker{job:Arc<(Mutex<Option<(u64,PathBuf,u64,bool)>>,Condvar)>,rx:mpsc::Receiver<Preview>}
+impl Worker{
+fn new(hwnd:H)->Self{let job=Arc::new((Mutex::new(None::<(u64,PathBuf,u64,bool)>),Condvar::new()));let j=job.clone();let(tx,rx)=mpsc::channel();thread::spawn(move||unsafe{let hr=CoInitializeEx(null_mut(),2);loop{let (gen,path,offset,full)={let mut g=j.0.lock().unwrap();while g.is_none(){g=j.1.wait(g).unwrap();}g.take().unwrap()};let mut bmp=0;let mut page=None;let mut listing=None;let mut error=None;let mut materialized=None;let virtual_path=archive::location(&path).is_some();let is_listing=path.is_dir()||(virtual_path&&archive::list(&path).is_ok());if is_listing{match list_preview(&path){Ok(v)=>listing=Some(v),Err(e)=>error=Some(e.to_string())}}else{let source=if virtual_path&&!is_image(&path)&&!is_text(&path)&&!is_video(&path){error=Some("No preview for this archive member type".into());None}else if virtual_path{match archive::materialize(&path){Ok(p)=>{materialized=Some(p.clone());Some(p)},Err(e)=>{error=Some(e.to_string());None}}}else{Some(path.clone())};if let Some(source)=source{let ext=source.extension().map(|x|x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();if is_video(&source)&&virtual_path{}else if is_image(&source)||["mp4","mkv","mov","avi","webm","wmv","pdf","mp3","flac"].contains(&ext.as_str()){if full&&is_image(&source){bmp=decode_image(&source,4096);}if bmp==0&&hr>=0{bmp=thumbnail_sized(&source,if full{4096}else{768});}}else if is_text(&source){match read_text_page(&source,offset){Ok(p)=>page=Some(p),Err(e)=>error=Some(e.to_string())}}}}if tx.send(Preview{generation:gen,path,materialized,bmp,page,listing,error}).is_err(){break;}PostMessageW(hwnd,WM_PREVIEW,0,0);}if hr>=0{CoUninitialize();}});Self{job,rx}}
+fn request(&self,gen:u64,p:PathBuf,offset:u64,full:bool){*self.job.0.lock().unwrap()=Some((gen,p,offset,full));self.job.1.notify_one();}}
+// Explicit mutually exclusive side panel modes; hidden/split remain layout state.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PreviewMode { Files, Player }
+fn next_preview(current:Option<PreviewMode>,requested:PreviewMode)->Option<PreviewMode>{if current==Some(requested){None}else{Some(requested)}}
+fn browser_mouse_button(w:usize)->Option<bool>{match (w>>16)&0xffff{1=>Some(true),2=>Some(false),_=>None}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PlayerShortcut { Inline, Full, Add }
+fn player_shortcut(k:u32,ctrl:bool,shift:bool,alt:bool,viewer:bool,full:bool)->Option<PlayerShortcut>{
+    if k!=0x4d||!ctrl||viewer{return None;}
+    match (shift,alt){(false,false)=>Some(PlayerShortcut::Inline),(false,true)=>Some(PlayerShortcut::Full),(true,false) if !full=>Some(PlayerShortcut::Add),(true,false)=>Some(PlayerShortcut::Full),_=>None}
+}
+fn panel_accent(foreground:bool,has_area:bool)->bool{foreground&&has_area}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PlayerArrow{Seek(i64),Track(bool),Select(bool)}
+fn player_arrow(k:u32,shift:bool)->Option<PlayerArrow>{match k{0x25|0x27 if shift=>Some(PlayerArrow::Track(k==0x27)),0x25|0x27=>Some(PlayerArrow::Seek(if k==0x25{-5}else{5})),0x26|0x28|0x21|0x22=>Some(PlayerArrow::Select(matches!(k,0x28|0x22))),_=>None}}
+#[cfg(test)]mod player_arrow_tests{use super::*;#[test]fn transport_and_selection_keys(){assert_eq!(player_arrow(0x25,false),Some(PlayerArrow::Seek(-5)));assert_eq!(player_arrow(0x27,false),Some(PlayerArrow::Seek(5)));assert_eq!(player_arrow(0x25,true),Some(PlayerArrow::Track(false)));assert_eq!(player_arrow(0x27,true),Some(PlayerArrow::Track(true)));for shift in [false,true]{assert_eq!(player_arrow(0x26,shift),Some(PlayerArrow::Select(false)));assert_eq!(player_arrow(0x28,shift),Some(PlayerArrow::Select(true)));}println!("PLAYER ARROW ROUTING PASS");}}
+fn retain_gallery_selection(pane:&mut Pane){let entries=&pane.entries;pane.selection.retain(|&n|entries.get(n).is_some_and(|e|!e.dir&&(is_image(&e.path)||is_video(&e.path))));}
+fn full_gallery_rect(r:Rect,dpi:i32)->Rect{let m=(5*dpi.max(1)+48)/96;Rect::new(r.left+m.min(r.w()/2),r.top+m.min(r.h()/2),r.w()-2*m,r.h()-2*m)}
+#[cfg(test)]mod full_gallery_tests{use super::*;#[test]fn full_window_grid(){for dpi in [96,120,144,192]{let r=Rect::new(0,0,1200,760);let g=full_gallery_rect(r,dpi);assert!(g.w()>r.w()*95/100&&g.h()>r.h()*95/100);let grid=Grid::new(g,dpi);assert!(grid.area.w()>r.w()*90/100);assert!(grid.cols*grid.rows<=64);}println!("FULL WINDOW GALLERY PASS");}}
+struct Tab{left:Pane,right:Option<Pane>,split:bool,hidden:bool,split_restore_hidden:bool,active:usize,previous_active:usize,preview_mode:PreviewMode}
+impl Tab{
+    fn toggle_split(&mut self){
+        if self.split{
+            self.split=false;
+            self.hidden=self.split_restore_hidden;
+            self.active=if self.right.is_some(){self.previous_active}else{0};
+            self.split_restore_hidden=false;
+        }else{
+            self.split_restore_hidden=self.hidden;
+            self.previous_active=self.active;
+            if self.right.is_none(){self.right=Some(Pane::new(self.left.path.clone()));}
+            self.hidden=false;
+            self.split=true;
+        }
+    }
+    fn close_gallery(&mut self){self.active=0;self.previous_active=0;self.split=false;self.hidden=true;self.split_restore_hidden=false;self.preview_mode=PreviewMode::Files;}fn new(p:PathBuf)->Self{Self{left:Pane::new(p),right:None,split:false,hidden:false,split_restore_hidden:false,active:0,previous_active:0,preview_mode:PreviewMode::Files}}fn pane(&self,i:usize)->&Pane{if i==1&&self.right.is_some(){self.right.as_ref().unwrap()}else{&self.left}}fn pane_mut(&mut self,i:usize)->&mut Pane{if i==1&&self.right.is_some(){self.right.as_mut().unwrap()}else{&mut self.left}}}
+#[derive(Clone,Copy)] enum EditKind{Path(usize),Rename(usize),NewFolder(usize),Filter(usize),MusicFilter}
+struct Edit{hwnd:H,kind:EditKind}
+enum DropDestination{Folder(PathBuf),Music}
+struct Layout{side:Rect,left:Rect,right:Rect,tabs:Rect,scale:i32,hscroll:[bool;2],list_font_size:i32}
+impl Layout{fn tab_width(&self,count:usize)->i32{aurora_explorer::tab_width(self.tabs.w(),count,self.u(150),self.u(48))}fn u(&self,n:i32)->i32{(n*self.scale+48)/96}fn pane(&self,i:usize)->Rect{if i==0{self.left}else{self.right}}fn nav(&self,i:usize,j:i32)->Rect{let p=self.pane(i);let x=(p.left+self.u(j*26)).min(p.right);let end=(p.left+self.u((j+1)*26)).min(p.right);Rect::new(x,p.top,end-x,self.u(HEADER).min(p.h()))}fn nav_count(&self,i:usize)->i32{if i==0{6}else{4}}fn row(&self,_i:usize)->i32{self.u(ROW+self.list_font_size-LIST_FONT_DEFAULT).max(1)}fn path(&self,i:usize)->Rect{let p=self.pane(i);let x=self.nav(i,self.nav_count(i)-1).right;Rect::new(x,p.top+self.u(4),p.right-x-self.u(6),self.u(26))}fn data(&self,i:usize)->Rect{let p=self.pane(i);Rect::new(p.left+1,p.top+self.u(HEADER)+self.row(i),p.w()-2,p.h()-self.u(HEADER)-self.row(i)-if self.hscroll[i]{self.u(12)}else{0})}fn rows(&self,i:usize)->usize{(self.data(i).h()/self.row(i)).max(1) as usize}fn hit(&self,i:usize,x:i32,y:i32,p:&Pane)->Option<usize>{let d=self.data(i);if !d.has(x,y){return None;}let n=p.scroll+((y-d.top)/self.row(i)) as usize;(n<p.entries.len()).then_some(n)}}
+struct ColumnDrag{pane:usize,boundary:usize,start:i32,widths:[i32;4],dpi:i32,original:Option<[i32;4]>}
+struct App{hwnd:H,inst:H,column_weights:[Option<[i32;4]>;2],column_offset:[i32;2],column_scroll_drag:Option<(usize,i32,i32)>,column_drag:Option<ColumnDrag>,archive_copy:Option<(u32,mpsc::Receiver<Result<Vec<PathBuf>,String>>)>,drop_registration:Option<crate::drag_drop::Registration>,tab:Vec<Tab>,current:usize,sidebar:bool,bookmarks:Vec<(String,PathBuf)>,disk_cache:[Option<(std::time::Instant,Option<DiskUsage>)>;2],disk_font:H,disk_font_dpi:i32,font:H,font_dpi:i32,list_font_size:i32,list_font:H,list_font_key:(i32,i32),edit:Option<Edit>,worker:Worker,image_surface:Option<Surface>,preview:Option<Preview>,wanted:Option<PathBuf>,generation:u64,tab_preview:Option<usize>,drag:Option<(usize,Point,Vec<PathBuf>)>,range_drag:Option<(usize,usize)>,status:String,viewer:bool,preview_offset:u64,prev_pages:Vec<u64>,listing_scroll:usize,focus:usize,bookmark_cursor:usize,bookmark_scroll:usize,text_view:TextView,text_generation:Option<u64>,video:Option<Video>,video_path:Option<(PathBuf,bool)>,video_error:Option<String>,volume:f32,muted:bool,gallery:Option<Gallery>,title:String,search_char:Option<char>,music:Music}
+impl Drop for App{fn drop(&mut self){if self.font!=0{unsafe{DeleteObject(self.font);}}if self.list_font!=0{unsafe{DeleteObject(self.list_font);}}if self.disk_font!=0{unsafe{DeleteObject(self.disk_font);}}}}
+fn default_path()->PathBuf{std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p|p.is_dir()).unwrap_or_else(||PathBuf::from("C:\\"))}
+fn default_bookmarks()->Vec<(String,PathBuf)>{let home=default_path();let mut v=vec![("Home".into(),home.clone()),("Downloads".into(),home.join("Downloads")),("Desktop".into(),home.join("Desktop"))];for (n,p) in [("ComfyUI",r"C:\ComfyUI"),("models",r"C:\ComfyUI\models"),("output",r"C:\ComfyUI\output"),("input",r"C:\ComfyUI\input"),("prompts",r"C:\ComfyUI\output\prompts"),("video",r"C:\ComfyUI\output\video"),("Projects",r"D:\progs")]{let p=PathBuf::from(p);if p.is_dir(){v.push((n.into(),p));}}unsafe{let drives=GetLogicalDrives();for i in 0..26{if drives&(1<<i)!=0{let n=format!("{}:\\",(b'A'+i as u8) as char);v.push((n.clone(),PathBuf::from(n)));}}}v}
+fn bookmarks_file()->Option<PathBuf>{std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("AuroraExplorer").join("bookmarks-v1.txt"))}
+fn bookmarks()->Vec<(String,PathBuf)>{let Some(f)=bookmarks_file()else{return default_bookmarks();};match fs::read_to_string(f){Ok(s) if s.lines().next()==Some("AURORA_BOOKMARKS_1")=>s.lines().skip(1).filter_map(|line|{let(n,p)=line.split_once('\t')?;let path=PathBuf::from(p);if n.is_empty()||!path.is_absolute(){None}else{Some((n.to_owned(),path))}}).collect(),_=>default_bookmarks()}}
+fn save_bookmarks(items:&[(String,PathBuf)])->std::io::Result<()>{let f=bookmarks_file().ok_or_else(||std::io::Error::new(std::io::ErrorKind::NotFound,"LOCALAPPDATA not set"))?;fs::create_dir_all(f.parent().unwrap())?;let tmp=f.with_extension(format!("{}.tmp",std::process::id()));let mut data=String::from("AURORA_BOOKMARKS_1\n");for(n,p)in items{data.push_str(n);data.push('\t');data.push_str(&p.to_string_lossy());data.push('\n');}fs::write(&tmp,data)?;fs::rename(&tmp,&f).map_err(|e|{let _=fs::remove_file(&tmp);e})}
+fn listing_rows(r:Rect,scale:i32)->usize{let u=|n:i32|(n*scale+48)/96;((r.h()-u(HEADER+56+30))/u(26).max(1)).max(0)as usize}
+unsafe fn draw_listing(dc:H,r:Rect,scale:i32,list:&Listing,scroll:usize){let u=|n:i32|(n*scale+48)/96;let x=r.left+u(10);let w=(r.w()-u(20)).max(0);let y=r.top+u(HEADER+4);let rows=listing_rows(r,scale);let label=if list.truncated{format!("First {} items (preview limit)",list.entries.len())}else{format!("{} items",list.entries.len())};text(dc,&label,Rect::new(x,y,w,u(24)),DIM,0x8024);let start=scroll.min(list.entries.len().saturating_sub(rows));for (j,e) in list.entries.iter().skip(start).take(rows).enumerate(){let rr=Rect::new(x,y+u(26)+j as i32*u(26),w,u(26));if j%2==1{fill(dc,rr,0x121212);}let c=if e.dir{0xe2b65f}else{DIM};if e.dir{fill(dc,Rect::new(rr.left+u(2),rr.top+u(6),u(8),u(4)),c);fill(dc,Rect::new(rr.left+u(2),rr.top+u(9),u(14),u(10)),c);}else{fill(dc,Rect::new(rr.left+u(4),rr.top+u(6),u(10),u(14)),c);}text(dc,&e.name,Rect::new(rr.left+u(22),rr.top,rr.w()-u(22),rr.h()),TXT,0x8024);}}
+// Keep the original full-window fallback for empty/invalid paint rectangles.
+fn paint_region(r:Rect,p:Rect)->Rect{let q=Rect{left:r.left.max(p.left),top:r.top.max(p.top),right:r.right.min(p.right),bottom:r.bottom.min(p.bottom)};if q.w()>0&&q.h()>0{q}else{r}}
+impl App{
+fn new(hwnd:H,inst:H,path:PathBuf)->Self{Self{hwnd,inst,column_weights:[None;2],column_offset:[0;2],column_scroll_drag:None,column_drag:None,archive_copy:None,drop_registration:None,tab:vec![Tab::new(path)],current:0,sidebar:true,bookmarks:bookmarks(),disk_cache:[None,None],disk_font:0,disk_font_dpi:0,font:0,font_dpi:0,list_font_size:load_list_font(),list_font:0,list_font_key:(0,0),edit:None,worker:Worker::new(hwnd),image_surface:None,preview:None,wanted:None,generation:0,tab_preview:None,drag:None,range_drag:None,status:String::new(),viewer:false,preview_offset:0,prev_pages:vec![],listing_scroll:0,focus:0,bookmark_cursor:0,bookmark_scroll:0,text_view:TextView::default(),text_generation:None,video:None,video_path:None,video_error:None,volume:1.0,muted:false,gallery:None,title:"Aurora Explorer".into(),search_char:None,music:Music::new(hwnd)}}
+fn t(&self)->&Tab{&self.tab[self.current]}fn tm(&mut self)->&mut Tab{&mut self.tab[self.current]}fn active(&self)->usize{self.t().active}
+fn preview_slot(&self)->Option<usize>{aurora_explorer::preview_slot(self.t().split,self.t().hidden,self.active())}
+fn file_slot(&self,i:usize)->bool{aurora_explorer::file_slot(self.t().split,self.t().hidden,self.active(),i)}
+fn layout(&self)->Layout{unsafe{let mut r=Rect::default();GetClientRect(self.hwnd,&mut r);let scale=GetDpiForWindow(self.hwnd).max(96) as i32;let u=|n:i32|(n*scale+48)/96;let margin=u(5);let tab_h=u(TAB_H);let y=margin+tab_h;let height=(r.h()-y-margin).max(0);let sw=if self.sidebar&&r.w()>u(500){u(156).min(r.w()/4)}else{0};let x=margin+sw+if sw>0{margin}else{0};let avail=(r.w()-x-margin).max(0);let gap=margin;let lw=if self.t().hidden{if self.active()==0{avail}else{0}}else if self.t().split||self.gallery.is_some(){(avail-gap).max(0)/2}else if self.active()==1{(avail-gap).max(0)*40/100}else{(avail-gap).max(0)*60/100};let mut layout=Layout{side:Rect::new(margin,y,sw,height),left:Rect::new(x,y,lw,height),right:if self.t().hidden{Rect::new(x,y,if self.active()==1{avail}else{0},height)}else{Rect::new(x+lw+gap,y,(avail-lw-gap).max(0),height)},tabs:Rect::new(margin,margin,r.w()-2*margin,tab_h),scale,hscroll:[false;2],list_font_size:self.list_font_size};for i in 0..2{let w=(layout.pane(i).w()-layout.u(10)).max(0);layout.hscroll[i]=w>0&&aurora_explorer::independent_columns(w,scale,self.column_weights[i]).iter().sum::<i32>()>w;}layout}}
+fn column_widths(&self,l:&Layout,i:usize)->[i32;4]{aurora_explorer::independent_columns((l.pane(i).w()-l.u(10)).max(0),l.scale,self.column_weights[i])}
+fn column_max_scroll(&self,l:&Layout,i:usize)->i32{(self.column_widths(l,i).iter().sum::<i32>()-(l.pane(i).w()-l.u(10)).max(0)).max(0)}
+fn cols(&self,l:&Layout,i:usize)->[i32;5]{let p=l.pane(i);let a=self.column_widths(l,i);let x=p.left+l.u(5)-self.column_offset[i].clamp(0,self.column_max_scroll(l,i));[x,x+a[0],x+a[0]+a[1],x+a[0]+a[1]+a[2],x+a.iter().sum::<i32>()]}
+fn column_bar(&self,l:&Layout,i:usize)->Option<(Rect,Rect)>{let max=self.column_max_scroll(l,i);if max==0||!self.file_slot(i)||!l.hscroll[i]{return None;}let p=l.pane(i);let track=Rect::new(p.left+l.u(4),p.bottom-l.u(11),p.w()-l.u(8),l.u(8));if track.w()<=0{return None;}let thumb_w=((i64::from(track.w())*i64::from(track.w())/i64::from(track.w()+max))as i32).max(l.u(18)).min(track.w());let x=track.left+((i64::from(track.w()-thumb_w)*i64::from(self.column_offset[i].clamp(0,max)))/i64::from(max))as i32;Some((track,Rect::new(x,track.top,thumb_w,track.h())))}
+fn horizontal_scroll(&mut self,l:&Layout,i:usize,delta:i32){self.column_offset[i]=self.column_offset[i].clamp(0,self.column_max_scroll(l,i)).saturating_add(delta).clamp(0,self.column_max_scroll(l,i));unsafe{InvalidateRect(self.hwnd,null(),0);}}
+fn begin_column_scroll(&mut self,l:&Layout,i:usize,p:Point)->bool{let Some((track,thumb))=self.column_bar(l,i)else{return false;};if !track.has(p.x,p.y){return false;}let max=self.column_max_scroll(l,i);if !thumb.has(p.x,p.y){let span=(track.w()-thumb.w()).max(1);self.column_offset[i]=((i64::from(p.x-track.left-thumb.w()/2)*i64::from(max))/i64::from(span)).clamp(0,i64::from(max))as i32;}self.column_scroll_drag=Some((i,p.x,self.column_offset[i].clamp(0,max)));unsafe{SetCapture(self.hwnd);InvalidateRect(self.hwnd,null(),0);}true}
+fn move_column_scroll(&mut self,p:Point){let Some((i,x,start))=self.column_scroll_drag else{return;};let l=self.layout();let Some((track,thumb))=self.column_bar(&l,i)else{return;};let span=(track.w()-thumb.w()).max(1);let max=self.column_max_scroll(&l,i);self.column_offset[i]=(i64::from(start)+i64::from(p.x-x)*i64::from(max)/i64::from(span)).clamp(0,i64::from(max))as i32;unsafe{InvalidateRect(self.hwnd,null(),0);}}
+fn column_hit(&self,p:Point)->Option<(usize,usize)>{
+ if self.viewer||self.music.visible||self.gallery.is_some()||self.tab_preview.is_some(){return None;}
+ let l=self.layout();for i in 0..2{let r=l.pane(i);if !self.file_slot(i)||!r.has(p.x,p.y)||p.y<r.top+l.u(HEADER)||p.y>=r.top+l.u(HEADER)+l.row(i){continue;}let c=self.cols(&l,i);if c[4]-c[0]<l.u(144){continue;}if let Some(b)=(1..=4).min_by_key(|&b|(p.x-c[b]).abs()).filter(|&b|(p.x-c[b]).abs()<=l.u(5)){return Some((i,b));}}None
+}
+fn begin_column_drag(&mut self,p:Point,dbl:bool)->bool{let Some((i,b))=self.column_hit(p)else{return false;};self.focus=i;self.tm().active=i;if dbl{self.column_weights[i]=None;self.column_offset[i]=0;self.redraw();return true;}let l=self.layout();let c=self.cols(&l,i);self.column_drag=Some(ColumnDrag{pane:i,boundary:b,start:p.x,widths:std::array::from_fn(|j|c[j+1]-c[j]),dpi:l.scale,original:self.column_weights[i]});unsafe{SetCapture(self.hwnd);SetCursor(LoadCursorW(0,32644usize as *const u16));}true}
+fn move_column_drag(&mut self,p:Point){let Some(d)=self.column_drag.as_ref()else{return;};let l=self.layout();if d.dpi!=l.scale{return;}let delta=p.x-d.start;if delta==0{self.column_weights[d.pane]=d.original;unsafe{InvalidateRect(self.hwnd,null(),0);}return;}if let Some(a)=aurora_explorer::independent_resize(d.widths,d.boundary,delta,d.dpi){self.column_weights[d.pane]=Some(a);unsafe{InvalidateRect(self.hwnd,null(),0);}}}
+fn gallery_rect(&self)->Rect{let mut r=Rect::default();unsafe{GetClientRect(self.hwnd,&mut r);}full_gallery_rect(r,self.layout().scale)}
+fn sync_preview(&mut self){let p=if self.viewer{self.t().pane(self.active()).current().map(|e|e.path.clone())}else if self.preview_slot().is_none()||self.gallery.is_some()||self.music_inline(){None}else{self.t().pane(self.active()).current().map(|e|e.path.clone())};if p!=self.wanted{self.generation=self.generation.wrapping_add(1);self.wanted=p.clone();self.image_surface.take();self.preview=None;self.preview_offset=0;self.prev_pages.clear();self.listing_scroll=0;if let Some(p)=p{if !is_video(&p)||p.is_dir()||self.t().pane(self.active()).archived{self.worker.request(self.generation,p,0,self.viewer);}}}}
+fn redraw(&mut self){if self.music.visible{self.sync_media();self.sync_title();self.music.set_timer(true);unsafe{InvalidateRect(self.hwnd,null(),0);}return;}if self.focus==2&&self.layout().side.w()==0{self.focus=self.active();}self.sync_gallery();self.sync_preview();self.sync_media();self.sync_title();let shown=self.music_inline();if shown{self.music.init();}self.music.set_timer(shown);unsafe{self.sync_text();InvalidateRect(self.hwnd,null(),0);}}
+fn sync_title(&mut self){
+    let title=if self.music.visible{self.music.title().map(str::to_owned).unwrap_or_else(||"Aurora Player".into())}else{self.t().pane(self.active()).current().filter(|e|!e.dir).map(|e|e.name.clone()).unwrap_or_else(||"Aurora Explorer".into())};
+    if self.title!=title{self.title=title;unsafe{SetWindowTextW(self.hwnd,wide(&self.title).as_ptr());}}
+}
+fn type_select(&mut self,c:char)->bool{
+    if self.gallery.is_some(){return true;}
+    if self.music.visible||self.viewer||self.edit.is_some()||self.tab_preview.is_some()||unsafe{key(0x11)||key(0x12)}||!c.is_alphanumeric(){return false;}
+    let i=self.active();
+    if !self.file_slot(self.focus)&&!(self.gallery.is_some()&&self.preview_slot()==Some(self.focus)){return false;}
+    let l=self.layout();let same=self.search_char.is_some_and(|old|old.to_lowercase().to_string()==c.to_lowercase().to_string());
+    self.search_char=Some(c);
+    let found={let p=self.t().pane(i);if let Some(g)=self.gallery.as_ref().filter(|_|self.preview_slot()==Some(self.focus)){
+        let len=g.indices.len();let start=if same{p.cursor.and_then(|n|g.indices.iter().position(|&j|j==n)).map(|j|j+1).unwrap_or(0)}else{0};
+        let prefix=c.to_lowercase().to_string();(0..len).map(|j|g.indices[(start+j)%len]).find(|&n|p.entries[n].name.to_lowercase().starts_with(&prefix))
+    }else{aurora_explorer::prefix_match(&p.entries,c,p.cursor,same)}};
+    if let Some(n)=found{let p=self.tm().pane_mut(i);p.select(n,false,false);p.keep_visible(l.rows(i));self.redraw();}true
+}
+fn toggle_gallery(&mut self){
+    self.drag=None;self.range_drag=None;self.music.selection_drag=None;unsafe{if GetCapture()==self.hwnd{ReleaseCapture();}}
+    if self.gallery.is_some(){self.gallery=None;self.tm().close_gallery();self.focus=0;self.redraw();return;}
+    if self.t().pane(self.active()).archived{self.fail("Gallery is unavailable inside archives");return;}
+    if self.edit.is_some(){self.finish_edit(true);}
+    self.music.visible=false;
+    self.focus=self.active();self.gallery=Some(Gallery::new(self.hwnd));self.redraw();
+}
+fn sync_gallery(&mut self){
+    if self.viewer{return;}
+    if self.t().pane(self.active()).archived{self.gallery=None;return;}
+    if self.gallery.is_none(){return;}
+    let l=self.layout();let grid=Grid::new(self.gallery_rect(),l.scale);let i=self.active();
+    let mut g=self.gallery.take().unwrap();
+    let p=self.t().pane(i);g.sync(self.current,i,p,&grid);
+    self.gallery=Some(g);
+}
+fn gallery_choose(&mut self,n:usize,open:bool){
+    let i=self.active();let l=self.layout();let p=self.tm().pane_mut(i);p.select(n,false,false);p.keep_visible(l.rows(i));
+    if open{self.viewer_toggle();}else{self.redraw();}
+}
+fn gallery_key(&mut self,k:u32)->bool{
+    if k==0x1b{self.toggle_gallery();return true;}
+    let l=self.layout();let grid=Grid::new(self.gallery_rect(),l.scale);
+    let Some(g)=self.gallery.as_ref()else{return false;};let cur=self.t().pane(self.active()).cursor;
+    let pos=cur.and_then(|n|g.indices.iter().position(|&j|j==n));
+    if matches!(k,0x20|0x0d){if let Some(pos)=pos.or_else(||(!g.indices.is_empty()).then_some(g.scroll*grid.cols)){if let Some(&n)=g.indices.get(pos){self.gallery_choose(n,true);}}return true;}
+    let n=g.indices.len();if n==0{return matches!(k,0x25..=0x28|0x21|0x22|0x23|0x24);}
+    let delta=match k{0x25=>-1,0x27=>1,0x26=>-(grid.cols as isize),0x28=>grid.cols as isize,0x21=>-((grid.cols*grid.rows) as isize),0x22=>(grid.cols*grid.rows) as isize,0x24=>-(n as isize),0x23=>n as isize,_=>return false};
+    let j=pos.map(|p|(p as isize+delta).clamp(0,n as isize-1) as usize).unwrap_or((g.scroll*grid.cols).min(n-1));let entry=g.indices[j];self.gallery_choose(entry,false);true
+}
+fn gallery_click(&mut self,l:&Layout,p:Point,dbl:bool){
+    self.focus=self.active();let grid=Grid::new(self.gallery_rect(),l.scale);
+    let hit=self.gallery.as_ref().and_then(|g|grid.hit(p,g.scroll).and_then(|pos|g.indices.get(pos).copied()));
+    if let Some(entry)=hit{if dbl{self.drag=None;self.gallery_choose(entry,true);return;}
+        let i=self.active();let ctrl=unsafe{key(0x11)};let shift=unsafe{key(0x10)};
+        let pane=self.tm().pane_mut(i);if !ctrl&&!shift&&pane.selection.contains(&entry){pane.cursor=Some(entry);}else{pane.select(entry,ctrl,shift);}
+        // The file pane includes non-media rows; never export them from Gallery.
+        retain_gallery_selection(pane);
+        let paths=pane.selected();if !ctrl&&!shift&&!paths.is_empty(){self.drag=Some((i,p,paths));unsafe{SetCapture(self.hwnd);}}
+    }else{let i=self.active();self.tm().pane_mut(i).selection.clear();}
+    self.redraw();
+}
+fn gallery_scroll(&mut self,delta:i32){let l=self.layout();let grid=Grid::new(self.gallery_rect(),l.scale);if let Some(g)=self.gallery.as_mut(){let max=grid.max_scroll(g.indices.len());g.scroll=(g.scroll as i64-(delta/120) as i64).clamp(0,max as i64) as usize;}self.redraw();}
+unsafe fn draw_gallery(&self,dc:H,l:&Layout){
+    let r=self.gallery_rect();let grid=Grid::new(r,l.scale);let u=|n|l.u(n);fill(dc,r,LINE);fill(dc,Rect::new(r.left+1,r.top+1,r.w()-2,r.h()-2),PANEL);
+    text(dc,"Gallery",Rect::new(r.left+u(8),r.top,u(105),u(HEADER)),TXT,0x8024);
+    let Some(g)=self.gallery.as_ref()else{return;};text(dc,&format!("{} · Alt+G",g.indices.len()),Rect::new(r.left+u(110),r.top,r.w()-u(118),u(HEADER)),CYAN,0x8026);
+    let p=self.t().pane(self.active());
+    if g.indices.is_empty(){text(dc,"No images or videos",grid.area,DIM,0x25);return;}
+    for (pos,&index) in g.indices.iter().enumerate().skip(g.scroll*grid.cols).take(grid.cols*grid.rows){
+        let Some(e)=p.entries.get(index)else{continue;};let tile=grid.tile(pos-g.scroll*grid.cols);if tile.w()<2||tile.h()<2{continue;}
+        let selected=p.selection.contains(&index);fill(dc,tile,if selected{SEL}else{0x121212});
+        let pic=Rect::new(tile.left+u(4),tile.top+u(4),tile.w()-u(8),tile.h()-u(28));
+        match g.bitmap(&e.path){Some(b) if b!=0=>draw_bitmap(dc,b,pic,true),Some(_)=>text(dc,if is_video(&e.path){"VIDEO"}else{"IMAGE"},pic,DIM,0x25),None=>text(dc,"…",pic,DIM,0x25)}
+        text(dc,&e.name,Rect::new(tile.left+u(4),tile.bottom-u(22),tile.w()-u(8),u(20)),if selected{SEL_TXT}else{TXT},0x8024);
+    }
+    let max=grid.max_scroll(g.indices.len());if max>0{let h=(grid.area.h()/((max+grid.rows) as i32).max(1)*grid.rows as i32).max(u(12)).min(grid.area.h());let y=grid.area.top+((grid.area.h()-h) as i64*g.scroll as i64/max as i64) as i32;fill(dc,Rect::new(r.right-u(4),y,u(3),h),0x505050);}
+}
+fn viewer_toggle(&mut self){if !self.viewer{if let Some(path)=self.music_selected(){self.music.start_path(path);self.show_music(true);return;}}if self.text_view.dragging{self.text_view.dragging=false;unsafe{ReleaseCapture();}}if self.viewer{self.video.take();self.video_path=None;self.video_error=None;self.viewer=false;}else{let Some(path)=self.t().pane(self.active()).current().filter(|e|!e.dir).map(|e|e.path.clone())else{return;};if !is_image(&path)&&!is_text(&path)&&!is_video(&path){return;}self.viewer=true;self.tab_preview=None;self.video_error=None;}self.wanted=None;self.image_surface.take();self.preview=None;unsafe{SetFocus(self.hwnd);}self.redraw();}
+fn open_video(&mut self,path:&Path,r:Rect){self.video.take();let silent=!self.viewer;self.video_path=Some((path.to_path_buf(),silent));if !silent{self.music.suspend_for_video();}self.video_error=None;match unsafe{Video::open_mode(self.hwnd,self.inst,path,r,silent)}{Ok(v)=>{if !silent{unsafe{v.audio(self.volume,self.muted);}}self.video=Some(v);},Err(e)=>self.video_error=Some(e)}}
+fn sync_media(&mut self){
+ let allowed=!self.music.visible&&(self.viewer||(self.preview_slot().is_some()&&!self.music_inline()&&self.gallery.is_none()));
+ let path=if allowed{self.t().pane(self.active()).current().filter(|e|!e.dir).map(|e|e.path.clone())}else{None};
+ let wanted=path.as_ref().filter(|p|is_video(p)).and_then(|p|{if archive::location(p).is_some(){self.preview.as_ref().filter(|v|v.path.as_path()==p.as_path()).and_then(|v|v.materialized.clone())}else{Some(p.clone())}}).map(|p|(p,!self.viewer));
+ if wanted!=self.video_path{self.video.take();self.video_path=None;self.video_error=None;if let Some((p,_))=wanted{let r=self.video_rect();self.open_video(&p,r);}}
+ let covered=self.tab_preview.is_some();
+ if let Some(v)=&self.video{unsafe{if covered{v.hide_surface();}else{v.resize(self.video_rect());}}}
+ let bmp=path.as_ref().filter(|p|is_image(p)).and_then(|path|self.preview.as_ref().filter(|p|&p.path==path)).map(|p|p.bmp).unwrap_or(0);
+ if bmp==0{self.image_surface.take();}else{
+  if self.image_surface.as_ref().map_or(true,|s|s.bitmap()!=bmp){self.image_surface.take();self.image_surface=unsafe{Surface::new(self.hwnd,self.inst,bmp,false)}.ok();}
+  if let Some(s)=&self.image_surface{unsafe{if covered{s.hide();}else{s.place(self.image_rect());}}}
+ }
+}
+fn preview_media_rect(&self)->Rect{let l=self.layout();let Some(i)=self.preview_slot()else{return Rect::default();};let r=l.pane(i);let x=r.left+l.u(7);let y=r.top+l.u(HEADER+4);Rect::new(x,y,r.w()-l.u(14),(r.bottom-l.u(56)-y).max(0))}
+fn image_rect(&self)->Rect{if !self.viewer{return self.preview_media_rect();}let l=self.layout();let mut r=Rect::default();unsafe{GetClientRect(self.hwnd,&mut r);}Rect::new(r.left+l.u(4),r.top+l.u(4),r.w()-l.u(8),r.h()-l.u(32))}
+fn video_step(&mut self,forward:bool){let i=self.active();let l=self.layout();let next={let p=self.t().pane(i);p.cursor.and_then(|pos|aurora_explorer::adjacent_video(&p.entries,pos,forward))};if let Some(n)=next{let p=self.tm().pane_mut(i);p.select(n,false,false);p.keep_visible(l.rows(i));self.wanted=None;self.redraw();}}
+fn video_key(&mut self,k:u32)->bool{match k{0x26|0x28=>self.video_step(k==0x28),0x25|0x27=>{if let Some(v)=&self.video{if unsafe{v.seek_relative(if k==0x25{-5}else{5})}{self.video_error=None;}else{self.video_error=Some("Seek unavailable for this stream".into());}}},0x20|0x0d=>{if let Some(v)=&self.video{unsafe{v.toggle();}}},0xbd|0x6d|0xbb|0x6b|0x30|0x60=>{if matches!(k,0x30|0x60){self.muted=!self.muted;}else{self.volume=(self.volume+if matches!(k,0xbd|0x6d){-0.05}else{0.05}).clamp(0.0,1.0);self.muted=false;}if let Some(v)=&self.video{unsafe{v.audio(self.volume,self.muted);}}},_=>return false}unsafe{InvalidateRect(self.hwnd,null(),0);}true}
+fn video_rect(&self)->Rect{if !self.viewer{return self.preview_media_rect();}let l=self.layout();let mut r=Rect::default();unsafe{GetClientRect(self.hwnd,&mut r);}Rect::new(r.left+l.u(4),r.top+l.u(4),r.w()-l.u(8),r.h()-l.u(58))}
+fn text_visible(&self)->bool{!self.music.visible&&(self.viewer||(self.gallery.is_none()&&self.preview_slot().is_some()&&!self.music_inline()))&&self.tab_preview.is_none()&&self.preview.as_ref().is_some_and(|p|p.page.is_some())}
+fn set_panel(&mut self,i:usize){self.search_char=None;if i<2&&self.t().hidden&&i!=self.active()||i==2&&self.layout().side.w()==0{return;}self.focus=i;if i<2&&self.file_slot(i){self.tm().active=i;}self.redraw();}
+fn move_panel(&mut self,right:bool){let side=self.layout().side.w()>0;let next=aurora_explorer::focus_neighbor(self.focus,right,side);self.set_panel(next);}
+fn bookmark_visible(&mut self){
+    let l=self.layout();let rows=BookmarkRows::new(&l,&self.bookmarks);
+    if rows.normal_rows>0{if let Some(rank)=normal_bookmarks(&self.bookmarks).position(|i|i==self.bookmark_cursor){
+        if rank<self.bookmark_scroll{self.bookmark_scroll=rank;}else if rank>=self.bookmark_scroll.saturating_add(rows.normal_rows){self.bookmark_scroll=rank+1-rows.normal_rows;}
+    }}
+    self.bookmark_scroll=self.bookmark_scroll.min(rows.max_scroll());
+}
+fn bookmark_step(&mut self,forward:bool){
+    let order=||normal_bookmarks(&self.bookmarks).chain(disk_bookmarks(&self.bookmarks));
+    let rank=order().position(|i|i==self.bookmark_cursor).unwrap_or(0);
+    let next=if forward{(rank+1).min(self.bookmarks.len().saturating_sub(1))}else{rank.saturating_sub(1)};
+    let index=order().nth(next);if let Some(i)=index{self.bookmark_cursor=i;}
+    self.bookmark_visible();self.redraw();
+}
+fn bookmark_hit(&self,l:&Layout,p:Point)->Option<usize>{BookmarkRows::new(l,&self.bookmarks).hit(l,&self.bookmarks,self.bookmark_scroll,p)}
+fn select_bookmark(&mut self){if let Some((_,path))=self.bookmarks.get(self.bookmark_cursor){self.navigate(self.active(),path.clone());}}
+fn text_click(&mut self,p:Point)->bool{if self.text_visible()&&self.text_rect(&self.layout()).has(p.x,p.y){if !self.viewer{self.focus=self.preview_slot().unwrap_or(self.active());}self.text_view.down(p,unsafe{key(0x10)});unsafe{SetCapture(self.hwnd);InvalidateRect(self.hwnd,null(),0);}return true;}false}
+fn text_key(&mut self,k:u32,ctrl:bool)->bool{if !self.text_visible(){return false;}match(k,ctrl){(0x43,true)=>{let s=self.text_view.selected();unsafe{copy_text(self.hwnd,&s);}},(0x41,true)=>self.text_view.all(),(0x21,true)=>self.page_step(false),(0x22,true)=>self.page_step(true),(0x26,false)=>self.text_view.scroll_by(-1),(0x28,false)=>self.text_view.scroll_by(1),(0x21,false)=>self.text_view.page(-1),(0x22,false)=>self.text_view.page(1),(0x24,false)=>self.text_view.end(false),(0x23,false)=>self.text_view.end(true),_=>return false};unsafe{InvalidateRect(self.hwnd,null(),0);}true}
+fn viewer_step(&mut self,delta:i32){let i=self.active();let l=self.layout();let p=self.tm().pane_mut(i);let Some(pos)=p.cursor else{return;};let found=adjacent_image(&p.entries,pos,delta>0);if let Some(n)=found{p.select(n,false,false);p.keep_visible(l.rows(i));self.redraw();}}
+fn page_step(&mut self,next:bool){let Some(page)=self.preview.as_ref().and_then(|p|p.page.as_ref())else{return;};let offset=if next{if page.next>=page.total{return;}let n=page.next;self.prev_pages.push(self.preview_offset);n}else{let Some(n)=self.prev_pages.pop()else{return;};n};let Some(path)=self.wanted.clone()else{return;};self.preview_offset=offset;self.generation=self.generation.wrapping_add(1);self.image_surface.take();self.preview=None;self.worker.request(self.generation,path,offset,self.viewer);self.redraw();}
+fn text_rect(&self,l:&Layout)->Rect{if self.viewer{let mut r=Rect::default();unsafe{GetClientRect(self.hwnd,&mut r);}return Rect::new(r.left+l.u(8),r.top+l.u(5),r.w()-l.u(16),r.h()-l.u(34));}let r=l.pane(self.preview_slot().unwrap_or(1));let u=|n|l.u(n);Rect::new(r.left+u(7),r.top+u(HEADER+4),r.w()-u(14),r.h()-u(HEADER+64))}
+unsafe fn sync_text(&mut self){if !self.text_visible(){return;}let l=self.layout();self.ensure_font(l.scale);if self.text_generation!=Some(self.generation){let p=self.preview.as_ref().unwrap();self.text_view.load(&p.path,&p.page.as_ref().unwrap().text);self.text_generation=Some(self.generation);}let (cell,line)=cell_size(self.hwnd,self.font);let r=self.text_rect(&l);self.text_view.configure(r,cell,line);}
+fn fail(&mut self,s:impl ToString){self.status=s.to_string();unsafe{alert(self.hwnd,&self.status);}self.redraw();}
+fn navigate(&mut self,i:usize,p:PathBuf){self.search_char=None;let p=if p.is_absolute(){p}else{self.t().pane(i).path.join(p)};if let Err(e)=self.tm().pane_mut(i).navigate(p){self.fail(e);}else{self.status.clear();self.redraw();}}
+fn go_up(&mut self,i:usize){if let Some(p)=self.t().pane(i).path.parent().map(Path::to_path_buf){self.navigate(i,p);}else if self.tm().pane_mut(i).clear_filter(){self.redraw();}}
+fn history(&mut self,i:usize,back:bool){if let Err(e)=self.tm().pane_mut(i).history(back){self.fail(e);}else{self.redraw();}}
+fn refresh(&mut self){self.disk_cache=[None,None];self.video.take();self.video_path=None;archive::invalidate();if let Some(g)=self.gallery.as_mut(){g.invalidate();}let t=self.tm();let a=t.left.refresh();if let Err(e)=a{t.left.error=e.to_string();}if let Some(r)=t.right.as_mut(){if let Err(e)=r.refresh(){r.error=e.to_string();}}self.wanted=None;self.image_surface.take();self.preview=None;self.redraw();}
+fn open(&mut self,i:usize){if let Some(e)=self.t().pane(i).current().cloned(){if e.dir{self.navigate(i,e.path);}else if self.t().pane(i).archived{match archive::materialize(&e.path){Ok(path)=>unsafe{shell_open(self.hwnd,&path);},Err(e)=>self.fail(e)}}else if archive::supported(&e.path){self.navigate(i,e.path);}else if is_audio(&e.path){self.music.start_path(e.path);self.show_music(true);}else{unsafe{shell_open(self.hwnd,&e.path);}}}}
+fn switch_split(&mut self){self.gallery=None;self.tm().toggle_split();self.focus=self.active();self.redraw();}
+fn toggle_extra(&mut self){self.gallery=None;let t=self.tm();t.hidden=!t.hidden;if !t.split{t.previous_active=t.active;}self.focus=self.active();self.redraw();}
+fn toggle_preview(&mut self){self.toggle_side(PreviewMode::Files);}
+fn toggle_folders(&mut self,i:usize){let rows=self.layout().rows(i);let pane=self.tm().pane_mut(i);pane.toggle_folders_first();pane.keep_visible(rows);self.redraw();}
+fn browser_history(&mut self,back:bool)->bool{if self.viewer||self.music.visible||self.gallery.is_some()||self.edit.is_some()||self.tab_preview.is_some()||self.drag.is_some(){return false;}self.history(self.active(),back);true}
+fn add_bookmark(&mut self){if self.t().pane(self.active()).archived{self.fail("Bookmarks inside archives are not supported");return;}let pane=self.t().pane(self.active());let path=pane.current().filter(|e|e.dir&&pane.cursor.is_some_and(|n|pane.selection.contains(&n))).map(|e|e.path.clone()).unwrap_or_else(||pane.path.clone());if let Some(j)=self.bookmarks.iter().position(|(_,p)|p==&path){self.bookmark_cursor=j;}else{let name=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();let pos=self.bookmarks.iter().position(|(_,p)|p.parent().is_none()).unwrap_or(self.bookmarks.len());let mut next=self.bookmarks.clone();next.insert(pos,(name,path));if let Err(e)=save_bookmarks(&next){self.fail(e);return;}self.bookmarks=next;self.bookmark_cursor=pos;}self.sidebar=true;self.bookmark_visible();self.redraw();}
+fn remove_bookmark(&mut self){if self.bookmark_cursor>=self.bookmarks.len(){return;}let mut next=self.bookmarks.clone();next.remove(self.bookmark_cursor);if let Err(e)=save_bookmarks(&next){self.fail(e);return;}self.bookmarks=next;self.bookmark_cursor=self.bookmark_cursor.min(self.bookmarks.len().saturating_sub(1));self.bookmark_visible();self.redraw();}
+fn add_tab(&mut self){self.gallery=None;if self.tab.len()>=64{return;}let t=self.t();let p=t.pane(t.active).path.clone();self.tab.push(Tab::new(p));self.current=self.tab.len()-1;self.focus=0;self.redraw();}
+fn close_tab(&mut self){self.gallery=None;if self.tab.len()>1{self.tab.remove(self.current);self.current=self.current.min(self.tab.len()-1);self.focus=self.t().active;self.redraw();}else{unsafe{PostMessageW(self.hwnd,0x10,0,0);}}}
+fn select_tab(&mut self,i:usize){self.search_char=None;if i<self.tab.len(){if i!=self.current{self.gallery=None;}self.current=i;self.focus=self.t().active;self.tab_preview=None;self.redraw();}}
+fn tab_cycle(&mut self,back:bool){let n=self.tab.len();if n>1{let p=self.tab_preview.unwrap_or(self.current);self.tab_preview=Some(if back{(p+n-1)%n}else{(p+1)%n});self.sync_media();unsafe{self.sync_text();InvalidateRect(self.hwnd,null(),0);}}}
+fn ensure_font(&mut self,dpi:i32){if self.font_dpi!=dpi||self.font==0{unsafe{let new=choose_font(dpi);if new!=0{if let Some(e)=&self.edit{SendMessageW(e.hwnd,0x30,new as usize,1);}if self.font!=0{DeleteObject(self.font);}self.font=new;}self.font_dpi=dpi;}}}
+fn update_disk_meters(&mut self,l:&Layout){
+    let rows=BookmarkRows::new(l,&self.bookmarks);
+    let mut needed=[false;2];
+    for j in disk_bookmarks(&self.bookmarks).take(rows.disk_rows){if let Some(i)=disk_slot(&self.bookmarks[j].1){needed[i]=true;}}
+    if !needed.iter().any(|&v|v){return;}
+    if self.disk_font_dpi!=l.scale{
+        unsafe{let new=choose_font((l.scale*12+LIST_FONT_DEFAULT/2)/LIST_FONT_DEFAULT);if self.disk_font!=0{DeleteObject(self.disk_font);}self.disk_font=new;}
+        self.disk_font_dpi=l.scale;
+    }
+    for (i,&visible) in needed.iter().enumerate(){
+        if visible&&self.disk_cache[i].as_ref().map_or(true,|(t,_)|t.elapsed()>=std::time::Duration::from_secs(10)){
+            self.disk_cache[i]=Some((std::time::Instant::now(),read_disk(i)));
+        }
+    }
+}
+fn ensure_list_font(&mut self,dpi:i32){
+    let key=(dpi,self.list_font_size);
+    if self.list_font_key==key{return;}
+    unsafe{
+        let new=if self.list_font_size==LIST_FONT_DEFAULT{0}else{choose_font((dpi*self.list_font_size+LIST_FONT_DEFAULT/2)/LIST_FONT_DEFAULT)};
+        if self.list_font!=0{DeleteObject(self.list_font);}
+        self.list_font=new;
+    }
+    self.list_font_key=key;
+}
+fn change_list_font(&mut self,delta:i32){
+    let next=list_font_step(self.list_font_size,delta);
+    if next==self.list_font_size{return;}
+    let Some(path)=list_font_pref_path()else{self.fail("Font settings directory unavailable");return;};
+    if let Err(e)=write_list_font(&path,next){self.fail(format!("Could not save Explorer font size: {e}"));return;}
+    self.list_font_size=next;
+    let l=self.layout();let rows=[l.rows(0),l.rows(1)];
+    for t in &mut self.tab{
+        t.left.scroll=t.left.scroll.min(t.left.entries.len().saturating_sub(rows[0]));
+        if let Some(p)=t.right.as_mut(){p.scroll=p.scroll.min(p.entries.len().saturating_sub(rows[1]));}
+    }
+    self.redraw();
+}
+fn begin_edit(&mut self,k:EditKind){if self.edit.is_some(){return;}if matches!(k,EditKind::Rename(i)|EditKind::NewFolder(i) if self.t().pane(i).archived){self.fail("Archive is read-only");return;}let l=self.layout();let (i,value)=match k{EditKind::Path(i)=>(i,self.t().pane(i).path.to_string_lossy().into_owned()),EditKind::Rename(i)=>{let p=self.t().pane(i);if p.selection.len()!=1{return;}let Some(e)=p.current()else{return;};if !p.selected().contains(&e.path){return;}(i,e.name.clone())},EditKind::NewFolder(i)=>(i,"New folder".into()),EditKind::Filter(i)=>(i,self.t().pane(i).filter.clone()),EditKind::MusicFilter=>(self.active(),self.music.query.clone())};let r=if matches!(k,EditKind::MusicFilter){Music::search_rect(self.music_rect(),l.scale)}else{l.path(i)};self.ensure_font(l.scale);unsafe{let h=CreateWindowExW(0,wide("EDIT").as_ptr(),wide(&value).as_ptr(),0x40000080,r.left,r.top,r.w(),r.h(),self.hwnd,101,self.inst,null_mut());if h==0{return;}if !crate::edit_theme::attach(h){DestroyWindow(h);self.status="Cannot initialize themed input".into();self.redraw();return;}SendMessageW(h,0x30,self.font as usize,1);SendMessageW(h,0x00b1,0,-1);self.edit=Some(Edit{hwnd:h,kind:k});ShowWindow(h,5);SetFocus(h);InvalidateRect(h,null(),0);UpdateWindow(h);}}
+fn edit_value(h:H)->String{unsafe{let len=GetWindowTextLengthW(h).clamp(0,32767);let mut b=vec![0u16;len as usize+1];let n=GetWindowTextW(h,b.as_mut_ptr(),len+1).max(0);b.truncate(n as usize);String::from_utf16_lossy(&b)}}
+fn sync_filter_edit(&mut self){
+    let Some(e)=self.edit.as_ref()else{return;};if matches!(e.kind,EditKind::MusicFilter){let value=Self::edit_value(e.hwnd);self.music.set_query(value);self.redraw();return;}let EditKind::Filter(i)=e.kind else{return;};
+    let value=Self::edit_value(e.hwnd);
+    if self.tm().pane_mut(i).set_filter(&value){self.search_char=None;self.redraw();}
+}
+fn start_filter(&mut self){
+    let i=self.active();self.focus=i;self.search_char=None;self.redraw();self.begin_edit(EditKind::Filter(i));
+}
+fn filter_to_list(&mut self,k:u32){
+    let Some(e)=self.edit.as_ref()else{return;};let EditKind::Filter(i)=e.kind else{return;};
+    self.finish_edit(true);self.focus=i;let rows=self.layout().rows(i);let p=self.tm().pane_mut(i);
+    if p.cursor.is_none(){if !p.entries.is_empty(){let n=if k==0x26{p.entries.len()-1}else{0};p.select(n,false,false);}}
+    else if k==0x26||k==0x28{p.step(if k==0x26{-1}else{1},false);}
+    p.keep_visible(rows);self.redraw();
+}
+fn finish_edit(&mut self,apply:bool){let Some(e)=self.edit.take()else{return;};let value=Self::edit_value(e.hwnd);unsafe{DestroyWindow(e.hwnd);SetFocus(self.hwnd);}if matches!(e.kind,EditKind::MusicFilter){self.music.set_query(if apply{value}else{String::new()});self.redraw();return;}if let EditKind::Filter(i)=e.kind{if apply{self.tm().pane_mut(i).set_filter(&value);}else{self.tm().pane_mut(i).clear_filter();}self.search_char=None;self.redraw();return;}if !apply{self.redraw();return;}match e.kind{EditKind::Path(i)=>{if !value.is_empty(){self.navigate(i,PathBuf::from(value));}},EditKind::Rename(i)=>{if !valid_name(&value){self.fail("Invalid Windows file name");return;}let Some(old)=self.t().pane(i).current().map(|e|e.path.clone())else{return;};let target=self.t().pane(i).path.join(&value);if old==target{return;}if target.exists(){self.fail("A file with this name already exists.");return;}let rc=unsafe{shell_op(self.hwnd,4,&[old],Some(&target))};self.refresh();if let Err(e)=rc{self.fail(e);}},EditKind::NewFolder(i)=>{if !valid_name(&value){self.fail("Invalid Windows folder name");return;}let dest=self.t().pane(i).path.join(value);if let Err(e)=fs::create_dir(dest){self.fail(e);}self.refresh();},EditKind::Filter(_)|EditKind::MusicFilter=>unreachable!()}}
+fn copy(&mut self,cut:bool){self.archive_copy=None;let archived=self.t().pane(self.active()).archived;if archived&&cut{self.fail("Archive is read-only; use Copy");return;}let paths=self.t().pane(self.active()).selected();if paths.is_empty(){return;}if archived{let (tx,rx)=mpsc::sync_channel(1);let hwnd=self.hwnd;self.archive_copy=Some((unsafe{GetClipboardSequenceNumber()},rx));self.status=format!("Preparing {} archive item(s) for Copy…",paths.len());thread::spawn(move||{let result=archive::materialize_many(&paths).map_err(|e|e.to_string());if tx.send(result).is_ok(){unsafe{PostMessageW(hwnd,WM_ARCHIVE_COPY,0,0);}}});self.redraw();return;}self.copy_paths(paths,cut);}
+fn copy_paths(&mut self,paths:Vec<PathBuf>,cut:bool){match unsafe{clip_write(self.hwnd,&paths,cut)}{Ok(())=>{self.status=format!("{} item(s) {}",paths.len(),if cut{"cut"}else{"copied"});self.redraw();},Err(e)=>self.fail(e)}}
+fn finish_archive_copy(&mut self){let Some((seq,rx))=self.archive_copy.take()else{return;};match rx.try_recv(){Ok(Ok(paths))=>{if unsafe{GetClipboardSequenceNumber()}==seq{self.copy_paths(paths,false);}else{self.status="Archive copy cancelled: clipboard changed".into();self.redraw();}},Ok(Err(e))=>self.fail(e),Err(mpsc::TryRecvError::Empty)=>self.archive_copy=Some((seq,rx)),Err(mpsc::TryRecvError::Disconnected)=>self.fail("Archive copy worker stopped")}}
+
+fn operation(&mut self,paths:Vec<PathBuf>,dest:PathBuf,moving:bool)->bool{if paths.is_empty(){return false;}if paths.iter().any(|p|!p.exists()){self.fail("Source is not a real file or directory");return false;}if !dest.is_dir(){self.fail("Target is not a directory");return false;}let canonical_dest=fs::canonicalize(&dest).ok();if moving&&paths.iter().any(|p|p.parent()==Some(dest.as_path())||canonical_dest.as_ref().is_some_and(|d|p.parent().and_then(|x|fs::canonicalize(x).ok()).as_ref()==Some(d))){self.fail("Source and destination are the same directory");return false;}if paths.iter().any(|p|p.is_dir()&&(dest.starts_with(p)||canonical_dest.as_ref().is_some_and(|d|fs::canonicalize(p).ok().is_some_and(|p|d.starts_with(p))))){self.fail("Cannot copy or move a directory into itself");return false;}let rc=unsafe{shell_op(self.hwnd,if moving{1}else{2},&paths,Some(&dest))};self.refresh();match rc{Ok(())=>true,Err(e)=>{self.fail(e);false}}}
+fn paste(&mut self){if self.archive_copy.is_some(){self.status="Archive copy still preparing; paste when copied".into();self.redraw();return;}if self.t().pane(self.active()).archived{self.fail("Archive is read-only");return;}let (paths,cut,seq)=unsafe{clip_read(self.hwnd)};if paths.is_empty(){self.status="No files in clipboard".into();self.redraw();return;}let dest=self.t().pane(self.active()).path.clone();if self.operation(paths,dest,cut)&&cut{unsafe{clip_clear_if(self.hwnd,seq);}}}
+fn delete(&mut self,permanent:bool){if self.t().pane(self.active()).archived{self.fail("Archive is read-only");return;}let paths=self.t().pane(self.active()).selected();if paths.is_empty(){return;}let mut names=paths.iter().take(3).map(|p|p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");if paths.len()>3{names.push_str(&format!("\n... and {} more",paths.len()-3));}let question=if permanent{format!("Permanently delete {} selected item(s)?\n\n{}\n\nThese items will NOT go to the Recycle Bin. This operation cannot be undone through the Recycle Bin.",paths.len(),names)}else{format!("Delete {} selected item(s)?\n\n{}\n\nWindows will use the Recycle Bin when available. Some locations may require permanent deletion.",paths.len(),names)};if !unsafe{crate::dialog::confirm_delete(self.hwnd,&question,permanent)}{return;}let r=unsafe{shell_delete(self.hwnd,&paths,permanent)};self.refresh();if let Err(e)=r{self.fail(e);}}
+fn keydown(&mut self,k:u32)->bool{let ctrl=unsafe{key(0x11)};let shift=unsafe{key(0x10)};let alt=unsafe{key(0x12)};let i=self.active();if !self.viewer&&!shift&&k==0x47&&((alt&&!ctrl)||(ctrl&&!alt)){self.toggle_gallery();return true;}if !self.viewer&&!self.music.visible&&self.gallery.is_some(){if ctrl&&!alt&&k==0x41{let indices=self.gallery.as_ref().unwrap().indices.clone();let pane=self.tm().pane_mut(i);pane.selection=indices.iter().copied().collect();if pane.cursor.is_none(){pane.cursor=indices.first().copied();}self.redraw();}else if !ctrl&&!alt{self.gallery_key(k);}return true;}if let Some(action)=player_shortcut(k,ctrl,shift,alt,self.viewer,self.music.visible){match action{PlayerShortcut::Inline=>self.toggle_inline_music(),PlayerShortcut::Full=>self.show_music(!self.music.visible),PlayerShortcut::Add=>{if self.t().pane(i).archived{self.fail("Extract audio before adding it to Player");return true;}let paths=self.t().pane(i).selected();self.music.add(paths);self.show_music(true);}}return true;}if self.music.visible{return self.music_key(k,ctrl,shift,alt);}if self.viewer{if k==0x1b{self.viewer_toggle();return true;}if self.text_key(k,ctrl){return true;}if self.t().pane(i).current().is_some_and(|e|is_video(&e.path)){self.video_key(k);return true;}if k==0x20{self.viewer_toggle();return true;}if self.preview.as_ref().is_some_and(|p|is_image(&p.path))||self.t().pane(i).current().is_some_and(|e|is_image(&e.path)){match k{0x25|0x26=>self.viewer_step(-1),0x27|0x28=>self.viewer_step(1),_=>{}}}return true;}if let Some(delta)=list_font_shortcut(k,ctrl,shift,alt,self.focus<2&&self.file_slot(self.focus)&&self.edit.is_none()){self.change_list_font(delta);return true;}if alt&&!ctrl&&!shift&&k==0x57{self.switch_split();return true;}if ctrl&&!alt&&!shift&&k==0x52{self.refresh();return true;}if ctrl&&!alt&&!shift&&k==0x50{self.toggle_preview();return true;}if ctrl&&!alt&&!shift&&k==0x53{self.toggle_folders(i);return true;}if !ctrl&&!alt&&matches!(k,0xa6|0xa7){return self.browser_history(k==0xa6);}if ctrl&&!alt&&k==0x46{self.start_filter();return true;}if !ctrl&&!alt&&k==0x1b&&self.tm().pane_mut(i).clear_filter(){self.search_char=None;self.redraw();return true;}if ctrl&&alt&&!shift&&k==0x45{self.sidebar=true;self.set_panel(2);return true;}if ctrl&&alt&&k==0x57{self.toggle_extra();return true;}if ctrl&&!alt&&matches!(k,0x25|0x27){self.move_panel(k==0x27);return true;}if self.preview_slot()==Some(self.focus){if !ctrl&&!alt&&self.preview.as_ref().is_some_and(|q|q.listing.is_some())&&matches!(k,0x26|0x28|0x21|0x22|0x23|0x24){let n=self.preview.as_ref().and_then(|q|q.listing.as_ref()).map_or(0,|v|v.entries.len());let rows=listing_rows(self.layout().pane(self.focus),self.layout().scale);let max=n.saturating_sub(rows) as i64;let d=match k{0x26=>-1,0x28=>1,0x21=>-(rows as i64),0x22=>rows as i64,0x24=>-max,0x23=>max,_=>0};self.listing_scroll=(self.listing_scroll as i64+d).clamp(0,max)as usize;unsafe{InvalidateRect(self.hwnd,null(),0);}return true;}if self.music_inline()&&((!ctrl&&!alt&&matches!(k,0x20|0x0d|0x25..=0x28|0x21|0x22|0x2e|0xbd|0xbb|0x30|0x6d|0x6b|0x60))||(ctrl&&!alt&&matches!(k,0x41|0x48))){return self.music_key(k,ctrl,shift,alt);}if self.gallery.is_some()&&!ctrl&&!alt&&self.gallery_key(k){return true;}if self.text_key(k,ctrl){return true;}if !ctrl&&!alt&&matches!(k,0x26|0x28|0x21|0x22|0x24|0x23){return true;}}if self.focus==2&&!ctrl&&!alt{match k{0x26=>{self.bookmark_step(false);return true;},0x28=>{self.bookmark_step(true);return true;},0x0d=>{self.select_bookmark();return true;},0x2e=>{if !shift{self.remove_bookmark();}return true;},0x71|0x20|0x21|0x22|0x24|0x23=>return true,_=>{}}}if !self.file_slot(self.focus)&&((ctrl&&matches!(k,0x43|0x58|0x56|0x41|0x4e|0x4c))||(!ctrl&&!alt&&matches!(k,0x2e|0x71|0x08|0x0d))){return true;}if ctrl&&!alt{match k{0x21=>self.page_step(false),0x22=>self.page_step(true),0x45=>{self.sidebar=!self.sidebar;if !self.sidebar&&self.focus==2{self.focus=self.active();}self.redraw();},0x42=>self.add_bookmark(),0x57=>self.switch_split(),0x44=>self.set_panel(1),0x53 if shift=>self.set_panel(0),0x43=>self.copy(false),0x58=>self.copy(true),0x56=>self.paste(),0x54=>self.add_tab(),0x09=>self.tab_cycle(shift),0x31..=0x39=>self.select_tab((k-0x31) as usize),0x4c=>self.begin_edit(EditKind::Path(i)),0x4e if shift=>self.begin_edit(EditKind::NewFolder(i)),0x51=>self.close_tab(),0x41=>{let p=self.tm().pane_mut(i);p.selection=(0..p.entries.len()).collect();if p.cursor.is_none()&&!p.entries.is_empty(){p.cursor=Some(0);}self.redraw();},_=>return false}return true;}if alt{match k{0x25=>self.history(i,true),0x27=>self.history(i,false),0x26=>self.go_up(i),_=>return false}return true;}if !self.file_slot(self.focus)&&k!=0x20{return false;}let l=self.layout();match k{0x20=>self.viewer_toggle(),0x0d=>self.open(i),0x08=>self.go_up(i),0x2e=>self.delete(shift),0x71=>self.begin_edit(EditKind::Rename(i)),0x26|0x28|0x21|0x22|0x24|0x23=>{let p=self.tm().pane_mut(i);let delta=match k{0x26=>-1,0x28=>1,0x21=>-(l.rows(i) as isize),0x22=>l.rows(i) as isize,0x24=>-(p.entries.len() as isize),_=>p.entries.len() as isize};p.step(delta,shift);p.keep_visible(l.rows(i));self.redraw();},0x1b=>{self.tab_preview=None;self.drag=None;self.range_drag=None;self.tm().pane_mut(i).selection.clear();self.redraw();},_=>return false}true}
+fn click(&mut self,p:Point,dbl:bool){if self.music.visible{self.music_click(p,dbl);return;}if (self.viewer||self.gallery.is_none())&&self.text_click(p){return;}if self.viewer{if let Some(v)=&self.video{unsafe{v.toggle();}}return;}let l=self.layout();if self.gallery.is_some(){self.gallery_click(&l,p,dbl);return;}if self.begin_column_drag(p,dbl){return;}if let Some(i)=self.tab_preview{self.select_tab(i);return;}if l.tabs.has(p.x,p.y){let w=l.tab_width(self.tab.len());let i=((p.x-l.tabs.left)/w.max(1)) as usize;if i<self.tab.len(){self.select_tab(i);}return;}if l.side.has(p.x,p.y){self.focus=2;if let Some(j)=self.bookmark_hit(&l,p){self.bookmark_cursor=j;let path=self.bookmarks[j].1.clone();self.navigate(self.active(),path);}self.redraw();return;}let i=if l.left.has(p.x,p.y){0}else if l.right.has(p.x,p.y){1}else{return;};if self.preview_slot()==Some(i){if self.music_inline(){self.focus=i;if p.y<l.pane(i).top+l.u(HEADER)&&p.x>l.pane(i).right-l.u(100){self.switch_split();return;}self.music_click(p,dbl);return;}if self.gallery.is_some(){self.gallery_click(&l,p,dbl);return;}self.focus=i;self.redraw();let r=l.pane(i);if p.y<r.top+l.u(HEADER){if p.x>r.right-l.u(120){self.switch_split();}else if p.x>=r.left+l.u(90)&&p.x<r.left+l.u(198)&&r.w()>=l.u(320){self.page_step(p.x>=r.left+l.u(144));}}else if dbl{self.viewer_toggle();}return;}if !self.file_slot(i){return;}self.focus=i;self.tm().active=i;let r=l.pane(i);if self.begin_column_scroll(&l,i,p){return;}if p.y<r.top+l.u(HEADER){if l.nav(i,0).has(p.x,p.y){self.history(i,true);}else if l.nav(i,1).has(p.x,p.y){self.history(i,false);}else if l.nav(i,2).has(p.x,p.y){self.go_up(i);}else if l.nav(i,3).has(p.x,p.y){if !dbl{self.toggle_folders(i);}}else if i==0&&l.nav(i,4).has(p.x,p.y){if !dbl{self.change_list_font(-1);}}else if i==0&&l.nav(i,5).has(p.x,p.y){if !dbl{self.change_list_font(1);}}else if l.path(i).has(p.x,p.y){let k=if self.t().pane(i).filter.is_empty(){EditKind::Path(i)}else{EditKind::Filter(i)};self.begin_edit(k);}return;}if p.y<r.top+l.u(HEADER)+l.row(i){let c=self.cols(&l,i);if p.x<c[0]||p.x>=c[4]{return;}let col=if p.x<c[1]{Column::Name}else if p.x<c[2]{Column::Kind}else if p.x<c[3]{Column::Size}else{Column::Modified};self.tm().pane_mut(i).sort(col);self.redraw();return;}let ctrl=unsafe{key(0x11)};let shift=unsafe{key(0x10)};if let Some(n)=l.hit(i,p.x,p.y,self.t().pane(i)){if dbl{self.tm().pane_mut(i).select(n,false,false);self.open(i);}else{let pane=self.tm().pane_mut(i);let was_selected=pane.selection.contains(&n);if !ctrl&&!shift&&was_selected{pane.cursor=Some(n);}else{pane.select(n,ctrl,shift);}let selected=pane.selected();if !ctrl&&!shift{if was_selected&&!pane.archived&&!selected.is_empty(){self.drag=Some((i,p,selected));}else{self.range_drag=Some((i,n));}unsafe{SetCapture(self.hwnd);}}self.redraw();}}else{let pane=self.tm().pane_mut(i);pane.selection.clear();pane.cursor=None;if !ctrl&&!shift&&!pane.entries.is_empty(){self.range_drag=Some((i,pane.entries.len()-1));unsafe{SetCapture(self.hwnd);}}self.redraw();}}
+fn drop_destination(&self,p:Point)->Option<DropDestination>{
+    if self.viewer||self.edit.is_some()||self.tab_preview.is_some(){return None;}
+    if self.gallery.is_some(){let pane=self.t().pane(self.active());return (!pane.archived&&self.gallery_rect().has(p.x,p.y)).then(||DropDestination::Folder(pane.path.clone()));}
+    if self.music.visible||(self.music_inline()&&self.music_rect().has(p.x,p.y)){return (!self.music.radio_active()).then_some(DropDestination::Music);}
+    let l=self.layout();
+    if l.tabs.has(p.x,p.y){let i=((p.x-l.tabs.left)/l.tab_width(self.tab.len()).max(1))as usize;let t=self.tab.get(i)?;let pane=t.pane(t.active);return (!pane.archived).then(||DropDestination::Folder(pane.path.clone()));}
+    if l.side.has(p.x,p.y){return self.bookmark_hit(&l,p).map(|j|DropDestination::Folder(self.bookmarks[j].1.clone()));}
+    if let Some(i)=self.preview_slot(){if l.pane(i).has(p.x,p.y)&&!self.music_inline()&&self.gallery.is_none(){let pane=self.t().pane(self.active());if pane.archived{return None;}return pane.current().filter(|e|e.dir).map(|e|DropDestination::Folder(e.path.clone()));}}
+    let i=if l.left.has(p.x,p.y)&&self.file_slot(0){0}else if l.right.has(p.x,p.y)&&self.file_slot(1){1}else{return None;};let pane=self.t().pane(i);if pane.archived{return None;}
+    let dir=l.hit(i,p.x,p.y,pane).and_then(|j|pane.entries.get(j)).filter(|e|e.dir).map(|e|e.path.clone()).unwrap_or_else(||pane.path.clone());Some(DropDestination::Folder(dir))
+}
+fn receive_drop(&mut self,p:Point,paths:Vec<PathBuf>,moving:bool)->bool{
+    if paths.is_empty()||paths.iter().any(|p|!p.is_absolute()||!p.exists()){return false;}
+    match self.drop_destination(p){Some(DropDestination::Music)=>{let tracks:Vec<_>=paths.into_iter().filter(|p|p.is_file()&&is_audio(p)).collect();if tracks.is_empty(){return false;}self.music.add(tracks);self.redraw();true},Some(DropDestination::Folder(dest))=>{
+        // Dropping on the source folder is a no-op, never creates duplicates.
+        let canonical=fs::canonicalize(&dest).ok();if paths.iter().any(|p|p.parent()==Some(dest.as_path())||canonical.as_ref().is_some_and(|d|p.parent().and_then(|x|fs::canonicalize(x).ok()).as_ref()==Some(d))){return false;}
+        if moving&&!unsafe{crate::dialog::confirm_move(self.hwnd,&format!("Move {} item(s) to {}?",paths.len(),dest.display()))}{return false;}
+        self.operation(paths,dest,moving)
+    },None=>false}
+}
+fn range_move(&mut self,p:Point){let Some((i,anchor))=self.range_drag else{return;};let l=self.layout();let d=l.data(i);let rows=l.rows(i);if d.w()<=0||d.h()<=0{return;}let pane=self.tm().pane_mut(i);if pane.entries.is_empty()||anchor>=pane.entries.len(){return;}if p.y<d.top{pane.scroll=pane.scroll.saturating_sub(1);}else if p.y>=d.bottom{pane.scroll=(pane.scroll+1).min(pane.entries.len().saturating_sub(rows));}let n=(pane.scroll+((p.y.clamp(d.top,d.bottom-1)-d.top)/l.row(i))as usize).min(pane.entries.len()-1);pane.anchor=Some(anchor);pane.select(n,false,true);unsafe{InvalidateRect(self.hwnd,null(),0);}}
+fn drop_internal(&mut self,p:Point){let Some((from,start,paths))=self.drag.take()else{return;};unsafe{ReleaseCapture();}if (p.x-start.x).abs().max((p.y-start.y).abs())<7{let l=self.layout();if self.gallery.is_some(){let grid=Grid::new(self.gallery_rect(),l.scale);let n=self.gallery.as_ref().and_then(|g|grid.hit(start,g.scroll).and_then(|j|g.indices.get(j).copied()));if let Some(n)=n{self.tm().pane_mut(from).select(n,false,false);self.redraw();}return;}if let Some(n)=l.hit(from,start.x,start.y,self.t().pane(from)){self.tm().pane_mut(from).select(n,false,false);self.redraw();}return;}let moving=unsafe{key(0x10)&&!key(0x11)};self.receive_drop(p,paths,moving);}
+
+fn context(&mut self,p:Point){if self.music.visible||self.music_inline(){if self.music.spectrum_rect(self.music_rect(),self.layout().scale).is_some_and(|q|q.has(p.x,p.y)){self.music_action(MusicAction::Visualizer);return;}}if self.viewer||self.music.visible||self.gallery.is_some(){return;}let l=self.layout();if l.side.has(p.x,p.y){if let Some(j)=self.bookmark_hit(&l,p){self.focus=2;self.bookmark_cursor=j;self.redraw();let mut screen=p;unsafe{ClientToScreen(self.hwnd,&mut screen);let menu=CreatePopupMenu();AppendMenuW(menu,0,1,wide("Remove bookmark\tDel").as_ptr());let cmd=TrackPopupMenu(menu,0x100|2,screen.x,screen.y,0,self.hwnd,null());DestroyMenu(menu);if cmd==1{self.remove_bookmark();}}}return;}if self.preview_slot().is_some_and(|i|l.pane(i).has(p.x,p.y)){return;}let i=if l.left.has(p.x,p.y)&&self.file_slot(0){0}else if l.right.has(p.x,p.y)&&self.file_slot(1){1}else{return;};self.focus=i;self.tm().active=i;if let Some(n)=l.hit(i,p.x,p.y,self.t().pane(i)){if !self.t().pane(i).selection.contains(&n){self.tm().pane_mut(i).select(n,false,false);}}else{self.tm().pane_mut(i).selection.clear();self.tm().pane_mut(i).cursor=None;}self.redraw();let mut p=p;unsafe{ClientToScreen(self.hwnd,&mut p);let m=CreatePopupMenu();for (id,label) in [(1,"Open"),(2,"Copy\tCtrl+C"),(3,"Cut\tCtrl+X"),(4,"Paste\tCtrl+V"),(5,"Rename\tF2"),(6,"Delete\tDel"),(16,"Delete permanently\tShift+Del"),(7,"New folder\tCtrl+Shift+N"),(8,"Refresh\tCtrl+R"),(9,"New tab\tCtrl+T"),(10,"Close tab\tCtrl+Q"),(11,"Toggle bookmarks\tCtrl+E"),(12,"Preview / split\tCtrl+W"),(13,"Add bookmark\tCtrl+B"),(14,"Toggle extra pane\tCtrl+Alt+W"),(15,"Gallery\tCtrl+G"),(17,"Filter\tCtrl+F"),(18,"Show / hide Preview\tCtrl+P"),(19,"Player in Preview\tCtrl+M"),(20,"Full Player\tCtrl+Alt+M")]{let flags=if self.t().pane(i).archived&&matches!(id,3|4|5|6|7|13|15|16){1}else{0};AppendMenuW(m,flags,id,wide(label).as_ptr());}let cmd=TrackPopupMenu(m,0x100|2,p.x,p.y,0,self.hwnd,null());DestroyMenu(m);match cmd{1=>self.open(i),2=>self.copy(false),3=>self.copy(true),4=>self.paste(),5=>self.begin_edit(EditKind::Rename(i)),6=>self.delete(false),16=>self.delete(true),7=>self.begin_edit(EditKind::NewFolder(i)),8=>self.refresh(),9=>self.add_tab(),10=>self.close_tab(),11=>{self.sidebar=!self.sidebar;self.redraw();},12=>self.switch_split(),13=>self.add_bookmark(),14=>self.toggle_extra(),15=>self.toggle_gallery(),17=>self.start_filter(),18=>self.toggle_preview(),19=>self.toggle_inline_music(),20=>self.show_music(true),_=>{}}}}
+fn scroll(&mut self,p:Point,delta:i32){if !self.viewer&&!self.music.visible&&self.gallery.is_some(){self.gallery_scroll(delta);return;}let l=self.layout();if let Some(slot)=self.preview_slot(){if l.pane(slot).has(p.x,p.y)&&self.preview.as_ref().is_some_and(|q|q.listing.is_some())&&!self.music.visible&&!self.viewer&&self.gallery.is_none(){let n=self.preview.as_ref().and_then(|q|q.listing.as_ref()).map_or(0,|v|v.entries.len());let rows=listing_rows(l.pane(slot),l.scale);self.listing_scroll=(self.listing_scroll as i64-(delta/120*3)as i64).clamp(0,n.saturating_sub(rows)as i64)as usize;unsafe{InvalidateRect(self.hwnd,null(),0);}return;}}if self.music.visible||(self.music_inline()&&self.music_rect().has(p.x,p.y)){let r=self.music_rect();self.music.scroll(r,l.scale,delta);self.redraw();return;}if self.text_visible()&&self.text_rect(&l).has(p.x,p.y){self.text_view.scroll_by(-(delta/120*3));unsafe{InvalidateRect(self.hwnd,null(),0);}return;}if self.viewer{return;}if l.side.has(p.x,p.y){let max=BookmarkRows::new(&l,&self.bookmarks).max_scroll();self.bookmark_scroll=(self.bookmark_scroll as i64-(delta/120*3) as i64).clamp(0,max as i64) as usize;unsafe{InvalidateRect(self.hwnd,null(),0);}return;}let i=if l.left.has(p.x,p.y)&&self.file_slot(0){0}else if l.right.has(p.x,p.y)&&self.file_slot(1){1}else{return;};let max=self.t().pane(i).entries.len().saturating_sub(l.rows(i));let pane=self.tm().pane_mut(i);pane.scroll=(pane.scroll as i64-(delta/120*3) as i64).clamp(0,max as i64) as usize;self.redraw();}
+unsafe fn draw_pane(&self,dc:H,l:&Layout,i:usize){let r=l.pane(i);let p=self.t().pane(i);let u=|n|l.u(n);fill(dc,r,LINE);fill(dc,Rect::new(r.left+1,r.top+1,r.w()-2,r.h()-2),PANEL);let top=Rect::new(r.left+1,r.top+1,r.w()-2,u(HEADER)-1);fill(dc,top,0x121212);for(j,s)in ["‹","›","↑","S","−","+"].iter().take(l.nav_count(i) as usize).enumerate(){let color=if j==3&&p.folders_first{CYAN}else if (j==4&&self.list_font_size>LIST_FONT_MIN)||(j==5&&self.list_font_size<LIST_FONT_MAX){TXT}else{DIM};text(dc,s,l.nav(i,j as i32),color,0x25);}let path=l.path(i);fill(dc,path,BG);if p.filter.is_empty(){text(dc,&p.path.to_string_lossy(),Rect::new(path.left+u(5),path.top,path.w()-u(10),path.h()),TXT,0x4024);}else{let label=format!("Filter: {}  [{}]",p.filter,p.entries.len());text(dc,&label,Rect::new(path.left+u(5),path.top,path.w()-u(10),path.h()),TXT,0x8024);fill(dc,Rect::new(path.left,path.bottom-1,path.w(),1),CYAN);}if self.list_font!=0{SelectObject(dc,self.list_font);}let row_h=l.row(i);let c=self.cols(&l,i);let hy=r.top+u(HEADER);fill(dc,Rect::new(r.left+1,hy,r.w()-2,row_h),0x161616);for (j,(label,col)) in [("Name",Column::Name),("Type",Column::Kind),("Size",Column::Size),("Modified",Column::Modified)].iter().enumerate(){let mut s=label.to_string();if p.column==*col{s.push_str(if p.descending{" ↓"}else{" ↑"});}text(dc,&s,Rect::new(c[j]+u(3),hy,c[j+1]-c[j]-u(6),row_h),DIM,0x8024);if j<4{fill(dc,Rect::new(c[j+1]-1,hy+u(5),1,(row_h-u(10)).max(0)),0x363636);}}let d=l.data(i);if !p.error.is_empty(){text(dc,&p.error,Rect::new(d.left+u(8),d.top+u(8),d.w()-u(16),u(60)),0xeab7a2,0x10);return;}for (n,e) in p.entries.iter().enumerate().skip(p.scroll).take(l.rows(i)){let y=d.top+(n-p.scroll) as i32*row_h;let row=Rect::new(d.left,y,d.w(),row_h.min(d.bottom-y));if row.h()<row_h{break;}if p.selection.contains(&n){fill(dc,row,SEL);}else if n%2==1{fill(dc,row,0x121212);}let ico=if e.dir{0xe2b65f}else{match e.kind.as_str(){"png"|"jpg"|"webp"=>0x9ad49c,"mp4"|"mkv"|"wav"|"mp3"=>0xd0a3eb,"zip"|"7z"|"rar"=>0xd6b36f,"safetensors"|"gguf"=>0x9ab9e8,"rs"|"py"|"json"|"yaml"=>0x7fcfdf,_=>0x9aabb9}};let x=c[0]+u(5);let iy=y+u(7)+(row_h-u(ROW))/2;if e.dir{fill(dc,Rect::new(x,iy,u(8),u(4)),ico);fill(dc,Rect::new(x,iy+u(3),u(15),u(10)),ico);}else{fill(dc,Rect::new(x+u(2),iy,u(11),u(14)),ico);fill(dc,Rect::new(x+u(4),iy+u(5),u(7),1),PANEL);fill(dc,Rect::new(x+u(4),iy+u(8),u(7),1),PANEL);}text(dc,&e.name,Rect::new(c[0]+u(24),y,c[1]-c[0]-u(28),row_h),if p.selection.contains(&n){SEL_TXT}else if e.dir{0xe3e8e9}else{TXT},0x8024);text(dc,&e.kind,Rect::new(c[1]+u(3),y,c[2]-c[1]-u(6),row_h),if p.selection.contains(&n){SEL_TXT}else{DIM},0x8024);let sz=if e.dir||e.bytes==archive::UNKNOWN_SIZE{"—".into()}else{aurora_explorer::column_size(e.bytes,(c[3]-c[2])*96/l.scale)};text(dc,&sz,Rect::new(c[2]+u(3),y,c[3]-c[2]-u(6),row_h),if p.selection.contains(&n){SEL_TXT}else{DIM},0x8026);let dt=date(e.modified);let dt=aurora_explorer::compact_date(&dt,(c[4]-c[3])*96/l.scale);text(dc,&dt,Rect::new(c[3]+u(3),y,c[4]-c[3]-u(6),row_h),if p.selection.contains(&n){SEL_TXT}else{DIM},0x8024);}if p.entries.is_empty(){text(dc,if p.filter.is_empty(){"Empty folder"}else{"No matching files"},Rect::new(d.left+u(8),d.top+u(8),d.w()-u(16),u(24)),DIM,0x24);}if p.entries.len()>l.rows(i){let h=(d.h() as i64*l.rows(i) as i64/p.entries.len() as i64).max(u(12) as i64).min(d.h().max(0) as i64) as i32;let max=p.entries.len().saturating_sub(l.rows(i)).max(1);let y=d.top+((d.h()-h) as i64*p.scroll.min(max) as i64/max as i64) as i32;fill(dc,Rect::new(d.right-u(3),y,u(3),h),0x505050);}}
+unsafe fn draw_preview(&self,dc:H,l:&Layout){let i=self.preview_slot().unwrap_or(1);let r=l.pane(i);if self.music_inline(){self.music.draw(dc,r,l.scale,false,None);return;}let u=|n|l.u(n);fill(dc,r,LINE);fill(dc,Rect::new(r.left+1,r.top+1,r.w()-2,r.h()-2),PANEL);text(dc,"Preview",Rect::new(r.left+u(10),r.top,u(85),u(HEADER)),TXT,0x8024);text(dc,"Split Ctrl+W",Rect::new(r.right-u(120),r.top,u(112),u(HEADER)),CYAN,0x8026);fill(dc,Rect::new(r.left+1,r.top+u(HEADER),r.w()-2,1),LINE);let Some(e)=self.t().pane(self.active()).current()else{text(dc,"Select a file or folder",Rect::new(r.left+u(10),r.top+u(45),r.w()-u(20),u(26)),DIM,0x25);return;};let x=r.left+u(7);let w=r.w()-u(14);let y=r.top+u(HEADER+4);let footer=(r.bottom-u(56)).max(y);if is_video(&e.path)&&!e.dir{if self.video.is_none(){text(dc,self.video_error.as_deref().or_else(||self.preview.as_ref().and_then(|p|p.error.as_deref())).unwrap_or("Loading silent video…"),Rect::new(x,y,w,(footer-y).max(0)),DIM,0x25);}}else if let Some(p)=self.preview.as_ref().filter(|p|p.path==e.path){if let Some(list)=&p.listing{draw_listing(dc,r,l.scale,list,self.listing_scroll);}else if let Some(page)=&p.page{if (page.total>page.next||self.preview_offset>0)&&r.w()>=u(320){text(dc,"< Prev",Rect::new(r.left+u(90),r.top,u(54),u(HEADER)),if self.preview_offset>0{CYAN}else{DIM},0x8024);text(dc,"Next >",Rect::new(r.left+u(144),r.top,u(54),u(HEADER)),if page.next<page.total{CYAN}else{DIM},0x8024);}self.text_view.draw(dc);text(dc,&format!("{} / {} · Ctrl+PgUp/PgDn",human_size(page.next),human_size(page.total)),Rect::new(x,footer+u(29),w,u(22)),DIM,0x8024);}else if p.bmp!=0{if self.image_surface.is_none(){draw_bitmap(dc,p.bmp,Rect::new(x,y,w,footer-y),true);}}else{text(dc,p.error.as_deref().unwrap_or("No preview available"),Rect::new(x,y,w,u(28)),DIM,0x25);}}else{text(dc,"Loading preview…",Rect::new(x,y,w,u(28)),DIM,0x25);}fill(dc,Rect::new(x,footer,w,1),LINE);text(dc,&e.name,Rect::new(x,footer+1,w,u(24)),TXT,0x8024);if !self.preview.as_ref().is_some_and(|p|p.page.is_some()){text(dc,&format!("{} · {} · {}",e.kind,if e.dir||e.bytes==archive::UNKNOWN_SIZE{"—".into()}else{human_size(e.bytes)},date(e.modified)),Rect::new(x,footer+u(25),w,u(25)),DIM,0x8024);}}
+unsafe fn draw_viewer(&self,dc:H,r:Rect,l:&Layout){let u=|n|l.u(n);fill(dc,r,BG);let e=self.t().pane(self.active()).current();if self.video.is_some(){}else if let Some(error)=&self.video_error{text(dc,error,r,DIM,0x25);}else if let Some(p)=self.preview.as_ref(){if p.page.is_some(){self.text_view.draw(dc);}else if p.bmp!=0{if self.image_surface.is_none(){draw_bitmap(dc,p.bmp,Rect::new(r.left+u(4),r.top+u(4),r.w()-u(8),r.h()-u(32)),true);}}else{text(dc,p.error.as_deref().unwrap_or("Preview format unavailable"),r,DIM,0x25);}}else{text(dc,"Loading preview…",r,DIM,0x25);}if let Some(e)=e{if is_video(&e.path){let clock=|t:i64|{let sec=t.max(0)/10_000_000;format!("{:02}:{:02}",sec/60,sec%60)};let timing=self.video.as_ref().and_then(|v|v.times()).map(|(p,d)|format!("{} / {}",clock(p),clock(d))).unwrap_or_default();let volume=if self.muted{"MUTE".into()}else{format!("{}%",(self.volume*100.0).round() as u32)};let header=format!("{}  {}  LOOP  {}",self.video_error.as_deref().unwrap_or(&e.name),timing,volume);text(dc,&header,Rect::new(r.left+u(8),r.bottom-u(52),r.w()-u(16),u(25)),TXT,0x8024);text(dc,"←/→ 5s   ↑/↓ video   -/= vol   0 mute   Esc",Rect::new(r.left+u(8),r.bottom-u(26),r.w()-u(16),u(24)),DIM,0x8024);return;}let help=if is_text(&e.path){if let Some(p)=self.preview.as_ref().and_then(|p|p.page.as_ref()){format!("{} / {}    Ctrl+PgUp/PgDn    Esc",human_size(p.next),human_size(p.total))}else{"Esc".into()}}else{"← / →    Esc".into()};text(dc,&format!("{}    {}",self.video_error.as_deref().unwrap_or(&e.name),help),Rect::new(r.left+u(10),r.bottom-u(27),r.w()-u(20),u(24)),DIM,0x8024);}}
+unsafe fn paint(&mut self){let mut ps:Paint=std::mem::zeroed();let screen=BeginPaint(self.hwnd,&mut ps);if screen==0{return;}let mut r=Rect::default();GetClientRect(self.hwnd,&mut r);if r.w()<=0||r.h()<=0{EndPaint(self.hwnd,&ps);return;}let l=self.layout();if self.music.spectrum_fast_paint()&&(self.music.visible||self.music_inline()){if let Some(q)=self.music.spectrum_rect(self.music_rect(),l.scale){let p=ps.rect;if p.left>=q.left&&p.top>=q.top&&p.right<=q.right&&p.bottom<=q.bottom{self.music.draw_spectrum(screen,q);EndPaint(self.hwnd,&ps);return;}}}self.ensure_font(l.scale);if (self.file_slot(0)||self.file_slot(1))&&!self.music.visible&&!self.viewer&&self.gallery.is_none(){self.ensure_list_font(l.scale);}self.sync_text();let dirty=if self.music.visible||self.viewer||self.gallery.is_some()||self.preview_slot().is_some(){r}else{paint_region(r,ps.rect)};let dc=CreateCompatibleDC(screen);let bmp=CreateCompatibleBitmap(screen,dirty.w(),dirty.h());let oldbmp=if dc!=0&&bmp!=0{SelectObject(dc,bmp)}else{0};let buffered=oldbmp!=0&&oldbmp!=-1&&(dirty.left==0&&dirty.top==0||SetViewportOrgEx(dc,-dirty.left,-dirty.top,null_mut())!=0);let dst=if buffered{dc}else{screen};let oldfont=if self.font!=0{SelectObject(dst,self.font)}else{0};SetBkMode(dst,1);fill(dst,r,BG);let u=|n|l.u(n);let shown=self.music.visible||self.music_inline();self.music.set_timer(shown);if self.music.visible{self.music.draw(dst,r,l.scale,true,None);}else if self.viewer{self.draw_viewer(dst,r,&l);}else if self.gallery.is_some(){self.draw_gallery(dst,&l);}else{if l.tabs.h()>0{let w=l.tab_width(self.tab.len());for(i,t)in self.tab.iter().enumerate(){let rr=Rect::new(l.tabs.left+i as i32*w,l.tabs.top,w-2,l.tabs.h()-2);fill(dst,rr,if i==self.current{SEL}else{PANEL});let s=t.left.path.file_name().unwrap_or(t.left.path.as_os_str()).to_string_lossy();text(dst,&format!("{}  {}",i+1,s),Rect::new(rr.left+u(6),rr.top,rr.w()-u(12),rr.h()),if i==self.current{SEL_TXT}else{DIM},0x8024);}}
+if l.side.w()>0{self.update_disk_meters(&l);fill(dst,l.side,LINE);fill(dst,Rect::new(l.side.left+1,l.side.top+1,l.side.w()-2,l.side.h()-2),PANEL);text(dst,"Bookmarks",Rect::new(l.side.left+u(8),l.side.top,l.side.w()-u(16),u(HEADER)),DIM,0x8024);let rows=BookmarkRows::new(&l,&self.bookmarks);if rows.disk_rows>0&&rows.disk_top>rows.top{fill(dst,Rect::new(l.side.left+u(8),rows.disk_top-u(4).min(rows.disk_top-rows.top),l.side.w()-u(16),1),LINE);}for(j,y,is_disk)in rows.visible(&self.bookmarks,self.bookmark_scroll){let(name,path)=&self.bookmarks[j];let active=if self.focus==2{self.bookmark_cursor==j}else{&self.t().pane(self.active()).path==path};if active{fill(dst,Rect::new(l.side.left+2,y,l.side.w()-4,u(ROW)),SEL);}if !is_disk{fill(dst,Rect::new(l.side.left+u(9),y+u(9),u(11),u(9)),if active{SEL_TXT}else{0x9aabb9});}if is_disk{
+    let usage=disk_slot(path).and_then(|i|self.disk_cache[i].as_ref()).and_then(|(_,d)|d.as_ref());
+    let (nr,lr,bar)=disk_meter_rects(&l,y);
+    text(dst,if disk_slot(path)==Some(0){"C:\\"}else{"D:\\"},nr,if active{SEL_TXT}else{TXT},0x8024);
+    let previous=if self.disk_font!=0{SelectObject(dst,self.disk_font)}else{0};
+    text(dst,usage.map_or("—",|d|d.label.as_str()),lr,TXT,0x8026);
+    if previous!=0{SelectObject(dst,previous);}
+    fill(dst,bar,0x1c3c44);
+    if let Some(d)=usage{fill(dst,Rect::new(bar.left,bar.top,d.used_width(bar.w()),bar.h()),CYAN);}
+}else{text(dst,name,Rect::new(l.side.left+u(27),y,l.side.w()-u(34),u(ROW)),if active{SEL_TXT}else{TXT},0x8024);}}}
+for i in 0..2{if self.file_slot(i){let r=l.pane(i);let saved=SaveDC(dst);if saved!=0{IntersectClipRect(dst,r.left,r.top,r.right,r.bottom);self.draw_pane(dst,&l,i);if let Some((track,thumb))=self.column_bar(&l,i){fill(dst,track,LINE);fill(dst,thumb,0x505050);}RestoreDC(dst,saved);}}else if self.preview_slot()==Some(i){self.draw_preview(dst,&l);}}let focus=if self.focus==2{l.side}else{l.pane(self.focus)};if panel_accent(GetForegroundWindow()==self.hwnd,focus.w()>0&&focus.h()>0){fill(dst,Rect::new(focus.left,focus.top,focus.w(),u(2).min(focus.h())),CYAN);}if let Some(i)=self.tab_preview{let count=self.tab.len().min(12);let w=(r.w()-u(40)).min(u(560)).max(1);let h=u(36+count as i32*32).min(r.h());let x=(r.w()-w)/2;let y=(r.h()-h)/2;fill(dst,Rect::new(x,y,w,h),CYAN);fill(dst,Rect::new(x+1,y+1,w-2,h-2),BG);text(dst,"Switch tab · release Ctrl to select",Rect::new(x+u(8),y,w-u(16),u(34)),CYAN,0x8024);let start=i.saturating_sub(count-1);for(j,t)in self.tab.iter().enumerate().skip(start).take(count){let rr=Rect::new(x+u(6),y+u(36+(j-start) as i32*32),w-u(12),u(30));if j==i{fill(dst,rr,SEL);}text(dst,&format!("{}  {}",j+1,t.left.path.display()),Rect::new(rr.left+u(5),rr.top,rr.w()-u(10),rr.h()),if j==i{SEL_TXT}else{TXT},0x8024);}}
+if !self.status.is_empty(){let w=u(340).min(r.w()/2);let rr=Rect::new(r.right-w-u(10),r.bottom-u(38),w,u(30));fill(dst,rr,0x161616);text(dst,&self.status,Rect::new(rr.left+u(6),rr.top,rr.w()-u(12),rr.h()),TXT,0x8024);}}draw_focus_frame(self.hwnd,dst,r);if oldfont!=0{SelectObject(dst,oldfont);}if buffered{BitBlt(screen,dirty.left,dirty.top,dirty.w(),dirty.h(),dc,dirty.left,dirty.top,0x00cc0020);}if oldbmp!=0&&oldbmp!=-1{SelectObject(dc,oldbmp);}if bmp!=0{DeleteObject(bmp);}if dc!=0{DeleteDC(dc);}EndPaint(self.hwnd,&ps);}
+}
+impl App{
+fn music_selected(&self)->Option<PathBuf>{if self.t().pane(self.active()).archived{return None;}self.t().pane(self.active()).current().filter(|e|!e.dir&&is_audio(&e.path)).map(|e|e.path.clone())}
+fn music_inline(&self)->bool{!self.viewer&&!self.music.visible&&self.gallery.is_none()&&self.preview_slot().is_some()&&self.t().preview_mode==PreviewMode::Player}
+fn toggle_inline_music(&mut self){self.toggle_side(PreviewMode::Player);}
+fn toggle_side(&mut self,requested:PreviewMode){
+    let current=if self.music.visible||self.preview_slot().is_none()||self.gallery.is_some(){None}else{Some(self.t().preview_mode)};
+    let next=next_preview(current,requested);
+    if self.edit.is_some(){self.finish_edit(true);}
+    self.music.transport_hover(None);self.music.finish_eq_drag();self.music.visible=false;
+    self.gallery=None;self.tab_preview=None;self.drag=None;self.range_drag=None;self.text_view.dragging=false;
+    unsafe{if GetCapture()==self.hwnd{ReleaseCapture();}SetFocus(self.hwnd);}
+    let t=self.tm();t.split=false;t.split_restore_hidden=false;t.hidden=next.is_none();t.previous_active=t.active;t.preview_mode=next.unwrap_or(PreviewMode::Files);
+    if next==Some(PreviewMode::Player){self.music.init();self.focus=self.preview_slot().unwrap_or(self.active());}else{self.focus=self.active();}
+    self.redraw();
+}
+fn music_rect(&self)->Rect{if self.music.visible{let mut r=Rect::default();unsafe{GetClientRect(self.hwnd,&mut r);}r}else{self.layout().pane(self.preview_slot().unwrap_or(1))}}
+fn show_music(&mut self,show:bool){self.music.selection_drag=None;self.music.transport_hover(None);if self.edit.is_some(){self.finish_edit(true);}self.music.init();if self.music.eq_drag.is_some(){self.music.finish_eq_drag();unsafe{ReleaseCapture();}}self.music.visible=show;if show{self.tab_preview=None;self.drag=None;self.range_drag=None;self.text_view.dragging=false;unsafe{ReleaseCapture();SetFocus(self.hwnd);}}else{self.focus=self.active();self.wanted=None;self.image_surface.take();self.preview=None;}self.redraw();}
+fn music_action(&mut self,a:MusicAction){if self.music.radio_active()&&matches!(a,MusicAction::Search|MusicAction::Add|MusicAction::Folder){return;}match a{MusicAction::Back=>self.show_music(false),MusicAction::Search=>{if !self.music.visible{self.show_music(true);}self.begin_edit(EditKind::MusicFilter);},MusicAction::Add=>{let folder=self.t().pane(self.active()).path.clone();let paths=unsafe{crate::music::choose_files(self.hwnd,&folder)};if !paths.is_empty(){self.music.add(paths);}},MusicAction::Folder=>{let folder=self.t().pane(self.active()).current().filter(|e|e.dir).map(|e|e.path.clone()).unwrap_or_else(||self.t().pane(self.active()).path.clone());self.music.add_folder(&folder);},_=>self.music.action(a)}self.redraw();}
+fn music_click(&mut self,p:Point,dbl:bool){self.music.init();let r=self.music_rect();let scale=self.layout().scale;if let Some(a)=self.music.hit(r,scale,p,self.music.visible){if let MusicAction::Track(i)=a{let ctrl=unsafe{key(0x11)};let shift=unsafe{key(0x10)};self.music.select_row(i,ctrl,shift);if dbl{self.music.play_selected();}else if !ctrl&&!shift{self.music.selection_drag=Some(i);unsafe{SetCapture(self.hwnd);}}}else if !dbl{if self.music.visible&&self.music.eq_page{use crate::music_eq_ui::Command as E;match a{MusicAction::Eq(E::Gain(i,_))=>{self.music.eq_drag=Some(i);unsafe{SetCapture(self.hwnd);}},MusicAction::Eq(E::Preamp(_))=>{self.music.eq_drag=Some(10);unsafe{SetCapture(self.hwnd);}},_=>{}}}self.music_action(a);}self.redraw();}}
+fn music_key(&mut self,k:u32,ctrl:bool,shift:bool,alt:bool)->bool{if alt{return false;}self.music.init();if ctrl{if self.music.radio_active()&&matches!(k,0x41|0x46|0x54|0x45|0x4f|0x31..=0x39|0x09){return true;}match k{0x49=>self.music_action(MusicAction::Radio),0x41=>self.music.select_all_rows(),0x56=>self.music_action(MusicAction::Visualizer),0x55=>self.music_action(if shift{MusicAction::Devices}else{MusicAction::Engine}),0x4b=>self.music_action(MusicAction::Fade(if shift{-1}else{1})),0x4a=>{if !self.music.visible{self.show_music(true);self.music.eq_page=false;}self.music_action(MusicAction::Eq(crate::music_eq_ui::Command::Page));},0x46=>self.music_action(MusicAction::Search),0x54=>self.music_action(MusicAction::New),0x45=>self.music_action(MusicAction::Library),0x4f=>self.music_action(if shift{MusicAction::Folder}else{MusicAction::Add}),0x53=>self.music.save(),0x52=>self.music_action(MusicAction::Repeat),0x48=>self.music_action(MusicAction::Shuffle),0x31..=0x39=>self.music.switch((k-0x31)as usize),0x09=>{let n=self.music.lib.lists.len();let i=self.music.lib.current;self.music.switch(if shift{(i+n-1)%n}else{(i+1)%n});},_=>return true,}self.redraw();return true;}
+if self.music.visible&&self.music.eq_page{use crate::music_eq_ui::Command as E;let action=match k{0x1b=>Some(E::Page),0x25=>Some(E::Select(-1)),0x27=>Some(E::Select(1)),0x26=>Some(E::Adjust(1)),0x28=>Some(E::Adjust(-1)),_=>None};if let Some(a)=action{self.music_action(MusicAction::Eq(a));return true;}if k==0x0d||k==0x2e{return true;}}
+if let Some(action)=player_arrow(k,shift){match action{PlayerArrow::Seek(delta)=>self.music.seek(delta),PlayerArrow::Track(forward)=>self.music.step(forward),PlayerArrow::Select(forward)=>{let r=self.music_rect();let scale=self.layout().scale;self.music.select_step(forward,shift,r,scale);}}self.redraw();return true;}
+match k{0x1b=>{if !self.music.radio_active()&&!self.music.query.is_empty(){self.music.set_query(String::new());}else if self.music.visible{self.show_music(false);}else{self.focus=self.active();}},0x20=>self.music_action(MusicAction::Play),0x0d=>self.music.play_selected(),0xbd|0x6d=>{let v=self.music.lib.volume.saturating_sub(5);self.music.volume(v);},0xbb|0x6b=>{let v=self.music.lib.volume.saturating_add(5);self.music.volume(v);},0x30|0x60=>self.music_action(MusicAction::Mute),0x2e=>self.music.remove_selected(),_=>return false,}self.redraw();true}
+}
+// The custom client frame may hide the DWM border. Mirror the WM's actual
+// requested border color when available; otherwise use the Aurora accent.
+// No DWM border attribute is written by Explorer, and inactive windows get
+// no colored frame. One physical pixel, independent of DPI.
+unsafe fn draw_focus_frame(hwnd:H,dc:H,r:Rect){
+    if GetForegroundWindow()!=hwnd||r.w()<2||r.h()<2{return;}
+    let mut bgr=0xffffffffu32;
+    let hr=DwmGetWindowAttribute(hwnd,34,(&mut bgr as *mut u32).cast(),4);
+    let c=if hr>=0&&bgr<=0xffffff{color(bgr)}else{CYAN};
+    fill(dc,Rect::new(r.left,r.top,r.w(),1),c);
+    fill(dc,Rect::new(r.left,r.bottom-1,r.w(),1),c);
+    fill(dc,Rect::new(r.left,r.top,1,r.h()),c);
+    fill(dc,Rect::new(r.right-1,r.top,1,r.h()),c);
+}
+unsafe extern "system" fn wnd(hwnd:H,msg:u32,w:W,l:L)->L{
+// Full client area, native activation and resize/move semantics. Do not ask
+// DefWindowProc to repaint a legacy white non-client strip on activation.
+if msg==0x83 && IsZoomed(hwnd)==0 {return 0;}
+if msg==0x85 && IsZoomed(hwnd)==0 {return 0;} // WM_NCPAINT
+if msg==0x86 {let result=DefWindowProcW(hwnd,msg,w,-1);InvalidateRect(hwnd,null(),0);return result;}
+if msg==0x133 {return crate::edit_theme::color_edit(w as H);} // WM_CTLCOLOREDIT, also during reentrant EDIT creation
+if msg==0x7||msg==0x8||msg==0x1c {let result=DefWindowProcW(hwnd,msg,w,l);InvalidateRect(hwnd,null(),0);return result;}
+if msg==0x84 {
+    let native=DefWindowProcW(hwnd,msg,w,l);
+    let mut p=point(l);if ScreenToClient(hwnd,&mut p)==0{return native;}
+    let mut r=Rect::default();if GetClientRect(hwnd,&mut r)==0||!r.has(p.x,p.y){return native;}
+    if GetCapture()!=0{return 1;}
+    if IsZoomed(hwnd)==0 {
+        let edge=((4*GetDpiForWindow(hwnd).max(96) as i32+48)/96).max(1);
+        let left=p.x<r.left+edge;let right=p.x>=r.right-edge;
+        let top=p.y<r.top+edge;let bottom=p.y>=r.bottom-edge;
+        let resize=match(left,right,top,bottom){(true,_,true,_)=>13,(_,true,true,_)=>14,(true,_,_,true)=>16,(_,true,_,true)=>17,(true,_,_,_)=>10,(_,true,_,_)=>11,(_,_,true,_)=>12,(_,_,_,true)=>15,_=>1};
+        if resize!=1{return resize;}
+    }
+    let drag=APP.with(|cell|{
+        let Ok(b)=cell.try_borrow()else{return false;};
+        let Some(a)=b.as_ref()else{return false;};
+        let layout=a.layout();let t=layout.tabs;
+        if a.music.visible&&a.edit.is_none(){let r=a.music_rect();return p.y>=r.top+layout.u(5)&&p.y<r.top+layout.u(30)&&p.x<r.right-layout.u(135);}
+        aurora_explorer::window_drag_hit(p.x,p.y,t.left,t.top,t.w(),t.h(),layout.tab_width(a.tab.len()),a.tab.len(),a.viewer||a.music.visible||a.gallery.is_some()||a.edit.is_some()||a.drag.is_some()||a.text_view.dragging||a.tab_preview.is_some())
+    });
+    return if drag{2}else{1}; // HTCAPTION, native move loop; file and tab clicks remain client input.
+}
+// Preserve normal activation/focus behavior; only clean up transient UI state.
+if msg==0x6 {
+    if w&0xffff==0 {
+        APP.with(|cell|{if let Ok(mut b)=cell.try_borrow_mut(){if let Some(a)=b.as_mut(){a.tab_preview=None;a.drag=None;a.range_drag=None;a.column_drag=None;a.column_scroll_drag=None;a.music.selection_drag=None;a.text_view.dragging=false;a.music.transport_hover(None);a.sync_media();}}});
+        if GetCapture()==hwnd{ReleaseCapture();}
+    }
+    let result=DefWindowProcW(hwnd,msg,w,l);
+    InvalidateRect(hwnd,null(),0);
+    return result;
+}
+if matches!(msg,0x20b|0x20c|0x20d){if let Some(back)=browser_mouse_button(w){if msg==0x20c{APP.with(|cell|{if let Ok(mut b)=cell.try_borrow_mut(){if let Some(a)=b.as_mut(){a.browser_history(back);}}});}return 1;}}
+// Begin the Shell drag only when a captured file drag leaves our client area.
+// No RefCell borrow is held while the OLE modal message loop runs.
+if msg==0x200&&w&1!=0{
+ let p=point(l);let paths=APP.with(|cell|{let mut b=cell.try_borrow_mut().ok()?;let a=b.as_mut()?;let (_,start,_)=a.drag.as_ref()?;let mut r=Rect::default();GetClientRect(hwnd,&mut r);if r.has(p.x,p.y)||(p.x-start.x).abs().max((p.y-start.y).abs())<7{return None;}a.drag.take().map(|(_,_,paths)|paths)});
+ if let Some(paths)=paths{if GetCapture()==hwnd{ReleaseCapture();}let result=crate::drag_drop::start(hwnd,&paths);APP.with(|cell|{if let Ok(mut b)=cell.try_borrow_mut(){if let Some(a)=b.as_mut(){if let Err(e)=result{a.status=e;}a.redraw();}}});return 0;}
+}
+if msg==0x20 && (l&0xffff)==1{let mut p=Point::default();if GetCursorPos(&mut p)!=0&&ScreenToClient(hwnd,&mut p)!=0{let hit=APP.with(|cell|cell.try_borrow().ok().and_then(|b|b.as_ref().map(|a|a.column_drag.is_some()||a.column_hit(p).is_some())).unwrap_or(false));if hit{SetCursor(LoadCursorW(0,32644usize as *const u16));return 1;}}}
+if msg==0x11{APP.with(|cell|{if let Ok(mut b)=cell.try_borrow_mut(){if let Some(a)=b.as_mut(){let _=session_state::save(a);a.music.save();}}});return 1;}
+if msg==0x14{return 1;}if msg==2{PostQuitMessage(0);return 0;}
+let handled=APP.with(|cell|{let Ok(mut b)=cell.try_borrow_mut()else{return false;};let Some(a)=b.as_mut()else{return false;};match msg{0xf=>a.paint(),0x3=>a.sync_media(),0x5|0x2e0=>{a.music.transport_hover(None);if let Some(e)=&a.edit{let r=match e.kind{EditKind::MusicFilter=>Music::search_rect(a.music_rect(),a.layout().scale),EditKind::Path(i)|EditKind::Rename(i)|EditKind::NewFolder(i)|EditKind::Filter(i)=>a.layout().path(i)};SetWindowPos(e.hwnd,0,r.left,r.top,r.w(),r.h(),0x14);}a.redraw();},0x100=>{if (w==0x2e||matches!(w,0x4d|0x50|0x53|0x47|0x57)&&key(0x11))&&l&(1isize<<30)!=0{return true;}return a.keydown(w as u32);},0x102=>{if let Some(c)=char::from_u32(w as u32){return a.type_select(c);}return false;},WM_GALLERY=>{if let Some(g)=a.gallery.as_mut(){g.collect();}InvalidateRect(hwnd,null(),0);},0x104 if (matches!(w,0x57|0x4d|0x45)&&key(0x11)&&key(0x12))||(matches!(w,0x47|0x57)&&key(0x12)&&!key(0x11))=>{if matches!(w,0x4d|0x47|0x57)&&l&(1isize<<30)!=0{return true;}return a.keydown(w as u32);},0x101=>{if w==0x11||w==0xa2||w==0xa3{if let Some(i)=a.tab_preview{a.select_tab(i);}}},0x201=>{SetFocus(hwnd);if let Some(e)=a.edit.as_ref(){let keep=matches!(e.kind,EditKind::Filter(_)|EditKind::MusicFilter);a.finish_edit(keep);}a.click(point(l),false);},0x203=>a.click(point(l),true),0x200=>{if a.column_scroll_drag.is_some()&&w&1!=0{a.move_column_scroll(point(l));}else if a.column_drag.is_some()&&w&1!=0{a.move_column_drag(point(l));}else if a.range_drag.is_some()&&w&1!=0{a.range_move(point(l));}else if a.music.selection_drag.is_some()&&w&1!=0{let r=a.music_rect();let scale=a.layout().scale;a.music.selection_move(r,scale,point(l));InvalidateRect(hwnd,null(),0);}else if a.music.eq_drag.is_some(){let r=a.music_rect();let scale=a.layout().scale;a.music.eq_drag_move(r,scale,point(l));InvalidateRect(hwnd,null(),0);}else if a.text_view.dragging{a.text_view.drag(point(l));InvalidateRect(hwnd,null(),0);}else{let area=if (a.music.visible||a.music_inline())&&a.tab_preview.is_none()&&a.edit.is_none()&&a.drag.is_none(){Some((a.music_rect(),a.layout().scale,point(l)))}else{None};if a.music.transport_hover(area){InvalidateRect(hwnd,null(),0);}}},0x2a3=>{if a.music.transport_hover(None){InvalidateRect(hwnd,null(),0);}},0x202=>{if a.column_scroll_drag.is_some(){a.move_column_scroll(point(l));a.column_scroll_drag=None;ReleaseCapture();a.redraw();}else if a.column_drag.is_some(){a.move_column_drag(point(l));a.column_drag=None;ReleaseCapture();a.redraw();}else if a.range_drag.take().is_some(){ReleaseCapture();a.redraw();}else if a.music.selection_drag.is_some(){let r=a.music_rect();let scale=a.layout().scale;a.music.selection_move(r,scale,point(l));a.music.selection_drag=None;ReleaseCapture();a.redraw();}else if a.music.eq_drag.is_some(){let r=a.music_rect();let scale=a.layout().scale;a.music.eq_drag_move(r,scale,point(l));a.music.finish_eq_drag();ReleaseCapture();InvalidateRect(hwnd,null(),0);}else if a.text_view.dragging{a.text_view.drag(point(l));a.text_view.dragging=false;ReleaseCapture();InvalidateRect(hwnd,null(),0);}else{a.drop_internal(point(l));}},0x215|0x1f=>{a.column_drag=None;a.column_scroll_drag=None;a.drag=None;a.range_drag=None;a.music.selection_drag=None;a.text_view.dragging=false;a.music.finish_eq_drag();},0x205=>{if let Some(e)=a.edit.as_ref(){let keep=matches!(e.kind,EditKind::Filter(_)|EditKind::MusicFilter);a.finish_edit(keep);}a.context(point(l));},0x20a|0x20e=>{let mut p=point(l);ScreenToClient(hwnd,&mut p);let delta=((w>>16) as u16 as i16) as i32;let layout=a.layout();let horizontal=msg==0x20e||key(0x10);if horizontal&&!a.viewer&&!a.music.visible&&a.gallery.is_none(){if let Some(i)=(0..2).find(|&i|a.file_slot(i)&&layout.pane(i).has(p.x,p.y)){a.horizontal_scroll(&layout,i,if msg==0x20e{delta}else{-delta});}else if msg==0x20a{a.scroll(p,delta);}}else if msg==0x20a{a.scroll(p,delta);}},0x233=>{let mut p=Point::default();let client=DragQueryPoint(w as H,&mut p)!=0;let paths=read_drop(w as H);DragFinish(w as H);if client{a.receive_drop(p,paths,false);}},crate::music_smtc::WM_SMTC_BUTTON=>{if a.music.smtc_button(w,l){a.redraw();}},crate::music_smtc::WM_SMTC_SEEK=>{if a.music.smtc_seek(w,l as i64){a.redraw();}},crate::native_audio::devices::WM_AUDIO_DEVICE=>{a.music.device_changed();a.redraw();},WM_MUSIC_DATA=>{a.music.collect();if a.music.visible||a.music_inline(){a.redraw();}},0x113 if w==crate::music::VISUAL_TIMER=>{let shown=a.music.visible||a.music_inline();let q=if shown{a.music.spectrum_rect(a.music_rect(),a.layout().scale)}else{None};if a.music.visual_tick(q.is_some()){if let Some(q)=q{InvalidateRect(hwnd,&q,0);}}},0x113 if w==MUSIC_TIMER=>{let shown=a.music.visible||a.music_inline();let visual=shown&&a.music.renderable();a.music.tick(visual);a.music.set_timer(shown);if visual{a.redraw();}else{a.sync_title();}},0x319=>{let cmd=((l as u32>>16)&0xfff) as u32;if matches!(cmd,1|2){return a.browser_history(cmd==1);}if a.music.active()&&a.video.as_ref().map_or(true,|v|v.silent)&&matches!(cmd,11|12|13|14|46|47){match cmd{11=>a.music.step(true),12=>a.music.step(false),13=>a.music.stop(),14=>a.music.toggle(),46=>a.music.resume_play(),47=>a.music.pause(),_=>{}}a.redraw();return true;}return false;},WM_VIDEO_ERROR=>{if a.music.owns(w){a.music.error(w,l as i32,false);a.redraw();return true;}if a.video.as_ref().is_some_and(|v|v.token==w){a.video.take();a.video_error=Some(if l as u32==0xc00d4e85{"Audio device is in use (0xc00d4e85). Close other exclusive audio apps, then reopen video.".into()}else{format!("Video playback failed: {:#x}. Esc to return, Enter in list to open externally.",l as i32)});InvalidateRect(hwnd,null(),0);}},WM_VIDEO_UI_TICK=>{if let Some(v)=a.video.as_ref().filter(|v|v.token==w&&!v.silent){v.update_timeline();}},WM_VIDEO_UI_SEEK=>{if let Some(v)=a.video.as_ref().filter(|v|v.token==w&&!v.silent){if !v.seek_absolute(l as i64){a.video_error=Some("Seek unavailable for this stream".into());InvalidateRect(hwnd,null(),0);}}},WM_VIDEO_TOGGLE=>{if let Some(v)=&a.video{if !v.silent{v.toggle();}}},WM_VIDEO_SEEK_ERROR=>{if a.music.owns(w){a.music.error(w,l as i32,true);a.redraw();return true;}if a.video.as_ref().is_some_and(|v|v.token==w){if a.video.as_ref().is_some_and(|v|v.cancel_restart()){if let Some((path,_))=a.video_path.clone(){let r=a.video_rect();a.open_video(&path,r);}}else{a.video_error=Some(format!("Seek failed: {:#x}",l as i32));}InvalidateRect(hwnd,null(),0);}},WM_VIDEO_EVENT=>{if a.music.owns(w){a.music.event(w,l as i64);a.redraw();return true;}if a.video.as_ref().is_some_and(|v|v.token==w){if l==6{if let Some(v)=&a.video{if v.silent{if !v.play(){a.video_error=Some("Silent video Play failed".into());a.video.take();}}else{v.audio(a.volume,a.muted);}}}else if l==11||l==3{let ok=if l==11{a.video.as_ref().is_some_and(|v|v.restart())}else{a.video.as_ref().is_some_and(|v|v.position_set())};if !ok{if let Some((path,_))=a.video_path.clone(){let r=a.video_rect();a.open_video(&path,r);}}}InvalidateRect(hwnd,null(),0);}},WM_ARCHIVE_COPY=>a.finish_archive_copy(),WM_PREVIEW=>{while let Ok(p)=a.worker.rx.try_recv(){if p.generation==a.generation{a.image_surface.take();a.preview=Some(p);}}a.sync_media();a.sync_text();InvalidateRect(hwnd,null(),0);},0x10=>{if let Err(e)=session_state::save(a){alert(hwnd,&format!("Cannot save Explorer session: {e}"));}a.drop_registration.take();a.image_surface.take();a.video.take();a.music.shutdown();DestroyWindow(hwnd);},_=>return false}true});if handled{0}else{DefWindowProcW(hwnd,msg,w,l)}}
+pub(crate) fn ole_can_drop(p:Point)->bool{APP.with(|cell|cell.try_borrow().ok().and_then(|b|b.as_ref().map(|a|a.drop_destination(p).is_some())).unwrap_or(false))}
+pub(crate) fn ole_receive(p:Point,paths:Vec<PathBuf>)->bool{APP.with(|cell|{let Ok(mut b)=cell.try_borrow_mut()else{return false;};let Some(a)=b.as_mut()else{return false;};a.receive_drop(p,paths,false)})}
+pub unsafe fn run(){SetProcessDpiAwarenessContext(-4);let ole=crate::drag_drop::Apartment::new();let inst=GetModuleHandleW(null());let class=wide("AuroraExplorerWindow");let wc=WndClass{style:8,proc:Some(wnd),cls_extra:0,wnd_extra:0,instance:inst,icon:0,cursor:LoadCursorW(0,32512usize as *const u16),background:0,menu:null(),name:class.as_ptr()};if RegisterClassW(&wc)==0{alert(0,"Cannot register Aurora Explorer window");return;}let hwnd=CreateWindowExW(0x40000,class.as_ptr(),wide("Aurora Explorer").as_ptr(),0x028f0000,100,100,1200,760,0,0,inst,null_mut());if hwnd==0{alert(0,"Cannot create Aurora Explorer window");return;}let explicit=std::env::args_os().nth(1).map(PathBuf::from).filter(|p|p.is_absolute()&&p.is_dir());let restore=explicit.is_none();let path=explicit.unwrap_or_else(default_path);APP.with(|a|*a.borrow_mut()=Some(App::new(hwnd,inst,path)));let registration=if ole.ready(){crate::drag_drop::Registration::new(hwnd)}else{None};APP.with(|a|{if let Some(a)=a.borrow_mut().as_mut(){a.drop_registration=registration;}});DragAcceptFiles(hwnd,1);let dark:i32=1;if DwmSetWindowAttribute(hwnd,20,(&dark as *const i32).cast(),4)<0{let _=DwmSetWindowAttribute(hwnd,19,(&dark as *const i32).cast(),4);}let caption=color(BG);let _=DwmSetWindowAttribute(hwnd,35,(&caption as *const u32).cast(),4);SetWindowPos(hwnd,0,0,0,0,0,0x237);ShowWindow(hwnd,5);APP.with(|cell|{if let Some(a)=cell.borrow_mut().as_mut(){if restore{session_state::restore(a);}a.redraw();}});UpdateWindow(hwnd);let mut m:Msg=std::mem::zeroed();while GetMessageW(&mut m,0,0,0)>0{let intercepted=if m.message==0x100{APP.with(|a|{let Ok(mut a)=a.try_borrow_mut()else{return false;};let Some(a)=a.as_mut()else{return false;};let Some(e)=a.edit.as_ref().filter(|e|e.hwnd==m.hwnd)else{return false;};let music_filter=matches!(e.kind,EditKind::MusicFilter);if music_filter&&matches!(m.wparam,13|27|0x28){a.finish_edit(m.wparam!=27);return true;}let filtering=matches!(e.kind,EditKind::Filter(_));if filtering&&matches!(m.wparam,13|0x26|0x28){a.filter_to_list(m.wparam as u32);return true;}if matches!(m.wparam,13|27){a.finish_edit(m.wparam==13);return true;}false})}else{false};if !intercepted{TranslateMessage(&m);DispatchMessageW(&m);APP.with(|a|{if let Ok(mut a)=a.try_borrow_mut(){if let Some(a)=a.as_mut(){if a.edit.as_ref().is_some_and(|e|e.hwnd==m.hwnd&&matches!(e.kind,EditKind::Filter(_)|EditKind::MusicFilter)){a.sync_filter_edit();}a.music.sync_smtc();}}});}}APP.with(|a|{a.borrow_mut().take();});crate::edit_theme::cleanup();}
+
+#[cfg(test)]mod archive_preview_tests{use super::*;#[test]fn folder_and_archive_preview(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");let p=list_preview(&root).unwrap();assert!(p.entries.iter().any(|e|e.name=="browse.zip"));for name in ["browse.zip","browse.7z"]{let p=list_preview(&root.join(name)).unwrap();assert!(!p.truncated);assert!(p.entries.iter().any(|e|e.name=="folder"&&e.dir));assert!(p.entries.iter().any(|e|e.name=="hello.txt"&&!e.dir));}println!("FOLDER AND ARCHIVE PREVIEW PASS");}}
+
+#[cfg(test)]mod sort_button_tests{use super::*;#[test]fn nav_and_path_do_not_overlap(){for scale in [96,120,144,168,192,240]{for w in [0,30,75,100,105,130,360,640,1000]{let l=Layout{side:Rect::default(),left:Rect::new(11,7,w,400),right:Rect::new(2000,7,w,400),tabs:Rect::default(),scale,hscroll:[false;2],list_font_size:LIST_FONT_DEFAULT};for i in [0,1]{let r=l.pane(i);let mut x=r.left;for j in 0..l.nav_count(i){let b=l.nav(i,j);assert_eq!(b.left,x);assert!(b.right<=r.right);if b.w()>0{assert!(b.has(b.left,b.top));assert!(!b.has(b.right,b.top));}x=b.right;}let path=l.path(i);assert_eq!(path.left,x);assert!(path.right<=r.right);}}}println!("FOLDER GROUP BUTTON GEOMETRY PASS");}}
+
+#[cfg(test)]mod inline_player_focus_tests{use super::*;
+ #[test]fn preview_player_policy(){
+   use PreviewMode::{Files,Player};
+   for mode in [Files,Player]{assert_eq!(next_preview(Some(mode),mode),None);assert_eq!(next_preview(None,mode),Some(mode));}
+   assert_eq!(next_preview(Some(Files),Player),Some(Player));assert_eq!(next_preview(Some(Player),Files),Some(Files));
+   for requested in [Files,Player]{assert_eq!(next_preview(next_preview(Some(requested),requested),requested),Some(requested));}
+   assert_eq!(browser_mouse_button(1<<16),Some(true));assert_eq!(browser_mouse_button(2<<16),Some(false));assert_eq!(browser_mouse_button(3<<16),None);
+   println!("EXCLUSIVE SIDE PANEL AND MOUSE HISTORY PASS");
+   assert_eq!(player_shortcut(0x4d,true,false,false,false,false),Some(PlayerShortcut::Inline));
+   assert_eq!(player_shortcut(0x4d,true,false,true,false,false),Some(PlayerShortcut::Full));
+   assert_eq!(player_shortcut(0x4d,true,false,false,false,true),Some(PlayerShortcut::Inline));
+   assert_eq!(player_shortcut(0x4d,true,false,true,false,true),Some(PlayerShortcut::Full));
+   assert_eq!(player_shortcut(0x4d,true,true,false,false,false),Some(PlayerShortcut::Add));
+   assert_eq!(player_shortcut(0x4d,true,true,false,false,true),Some(PlayerShortcut::Full));
+   assert_eq!(player_shortcut(0x4d,false,false,false,false,false),None);
+   assert_eq!(player_shortcut(0x4d,true,false,true,true,false),None);
+   assert_eq!(player_shortcut(0x52,true,false,false,false,false),None);
+   println!("INLINE PLAYER PREVIEW POLICY PASS");
+ }
+ #[test]fn foreground_panel_policy(){for foreground in [false,true]{for area in [false,true]{assert_eq!(panel_accent(foreground,area),foreground&&area);}}println!("FOREGROUND PANEL ACCENT PASS");}
+}
+
+#[cfg(test)]mod selection_gallery_tests{use super::*;#[test]fn range_and_gallery_policy(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");let mut t=Tab::new(root.clone());assert!(t.left.entries.len()>=3);t.left.select(0,false,false);t.left.select(2,false,true);assert_eq!(t.left.selection.iter().copied().collect::<Vec<_>>(),vec![0,1,2]);t.left.select(1,false,true);assert_eq!(t.left.selection.iter().copied().collect::<Vec<_>>(),vec![0,1]);t.right=Some(Pane::new(root));t.active=1;t.previous_active=1;t.hidden=false;t.split=false;t.preview_mode=PreviewMode::Player;t.close_gallery();assert_eq!(t.active,0);assert!(t.hidden&&!t.split);assert_eq!(t.preview_mode,PreviewMode::Files);assert!(t.right.is_some());println!("RANGE SELECTION AND GALLERY EXIT PASS");}}
+
+// Versioned, bounded session storage. No additional worker or periodic timer.
+// Paths and selection are stored by value (not row indexes) and restored against fresh listings.
+mod session_state {
+    use super::*;
+    use std::io::{self, Read, Write};
+    const MAGIC: &[u8] = b"AURORA_SESSION_1\0";
+    const LIMIT: usize = 8*1024*1024;
+    const HISTORY: usize = 128;
+    const SELECTION: usize = 2048;
+    fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Invalid Aurora session")}
+    fn path()->Option<PathBuf>{std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("AuroraExplorer").join("session-v1.bin"))}
+    struct Writer(Vec<u8>);
+    impl Writer {
+        fn n(&mut self,n:usize){self.0.extend_from_slice(&(n.min(u32::MAX as usize) as u32).to_le_bytes());}
+        fn flag(&mut self,b:bool){self.n(b as usize);}
+        fn string(&mut self,s:&str){self.n(s.len());self.0.extend_from_slice(s.as_bytes());}
+        fn path(&mut self,p:&Path){self.string(&p.to_string_lossy());}
+        fn paths(&mut self,paths:&[PathBuf],max:usize){let start=paths.len().saturating_sub(max);self.n(paths.len()-start);for p in &paths[start..]{self.path(p);}}
+        fn optional_path(&mut self,p:Option<&Path>){self.flag(p.is_some());if let Some(p)=p{self.path(p);}}
+        fn pane(&mut self,p:&Pane){
+            self.path(&p.path);self.n(match p.column{Column::Name=>0,Column::Kind=>1,Column::Size=>2,Column::Modified=>3});self.flag(p.descending);self.flag(p.folders_first);self.string(&p.filter);self.n(p.scroll);
+            self.paths(&p.back,HISTORY);self.paths(&p.forward,HISTORY);self.paths(&p.selected(),SELECTION);self.optional_path(p.current().map(|e|e.path.as_path()));self.optional_path(p.anchor.and_then(|i|p.entries.get(i)).map(|e|e.path.as_path()));
+        }
+    }
+    struct Reader<'a>(&'a [u8]);
+    impl<'a> Reader<'a>{
+        fn bytes(&mut self,n:usize)->Option<&'a [u8]>{if n>self.0.len(){return None;}let (a,b)=self.0.split_at(n);self.0=b;Some(a)}
+        fn n(&mut self)->Option<usize>{Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?)as usize)}
+        fn bounded(&mut self,max:usize)->Option<usize>{self.n().filter(|&n|n<=max)}
+        fn flag(&mut self)->Option<bool>{Some(self.bounded(1)?!=0)}
+        fn string(&mut self)->Option<String>{let n=self.bounded(131072)?;let s=std::str::from_utf8(self.bytes(n)?).ok()?;if s.contains('\0'){return None;}Some(s.to_owned())}
+        fn path(&mut self)->Option<PathBuf>{let p=PathBuf::from(self.string()?);p.is_absolute().then_some(p)}
+        fn paths(&mut self,max:usize)->Option<Vec<PathBuf>>{let n=self.bounded(max)?;(0..n).map(|_|self.path()).collect()}
+        fn optional_path(&mut self)->Option<Option<PathBuf>>{if self.flag()?{Some(Some(self.path()?))}else{Some(None)}}
+        fn pane(&mut self)->Option<PaneState>{Some(PaneState{path:self.path()?,column:match self.bounded(3)?{0=>Column::Name,1=>Column::Kind,2=>Column::Size,_=>Column::Modified},descending:self.flag()?,folders:self.flag()?,filter:self.string()?,scroll:self.n()?,back:self.paths(HISTORY)?,forward:self.paths(HISTORY)?,selected:self.paths(SELECTION)?,cursor:self.optional_path()?,anchor:self.optional_path()?})}
+    }
+    struct PaneState{path:PathBuf,column:Column,descending:bool,folders:bool,filter:String,scroll:usize,back:Vec<PathBuf>,forward:Vec<PathBuf>,selected:Vec<PathBuf>,cursor:Option<PathBuf>,anchor:Option<PathBuf>}
+    impl PaneState{
+        fn restore(self)->Pane{
+            // A removed or inaccessible folder remains visible with its existing
+            // error message; it can be refreshed, or navigated away from.
+            let mut p=Pane::new(self.path);p.back=self.back;p.forward=self.forward;p.folders_first=self.folders;
+            if !self.filter.is_empty(){p.set_filter(&self.filter);}p.column=self.column;p.descending=!self.descending;p.sort(self.column);
+            let selected:std::collections::BTreeSet<_>=self.selected.into_iter().collect();p.selection=p.entries.iter().enumerate().filter(|(_,e)|selected.contains(&e.path)).map(|(i,_)|i).collect();
+            p.cursor=self.cursor.and_then(|q|p.entries.iter().position(|e|e.path==q));p.anchor=self.anchor.and_then(|q|p.entries.iter().position(|e|e.path==q)).or(p.cursor);p.scroll=self.scroll.min(p.entries.len().saturating_sub(1));p
+        }
+    }
+    struct TabState{left:PaneState,right:Option<PaneState>,split:bool,hidden:bool,split_restore_hidden:bool,active:usize,previous:usize,mode:PreviewMode}
+    impl TabState{fn restore(self)->Tab{let right=self.right.map(PaneState::restore);let has=right.is_some();Tab{left:self.left.restore(),right,split:self.split&&has,hidden:self.hidden,split_restore_hidden:self.split&&has&&self.split_restore_hidden,active:if has{self.active}else{0},previous_active:if has{self.previous}else{0},preview_mode:self.mode}}}
+    struct State{tabs:Vec<TabState>,current:usize,sidebar:bool,focus:usize,bookmark_cursor:usize,bookmark_scroll:usize,weights:[Option<[i32;4]>;2],volume:f32,muted:bool,full_music:bool,gallery:bool,gallery_scroll:usize}
+    fn encode(a:&App)->Vec<u8>{
+        let mut w=Writer(MAGIC.to_vec());w.n(a.tab.len());w.n(a.current);w.flag(a.sidebar);w.n(a.focus);w.n(a.bookmark_cursor);w.n(a.bookmark_scroll);
+        for weight in a.column_weights{w.flag(weight.is_some());if let Some(weight)=weight{for v in weight{w.n(v as usize);}}}
+        w.n(a.volume.to_bits()as usize);w.flag(a.muted);w.flag(a.music.visible);w.flag(a.gallery.is_some());w.n(a.gallery.as_ref().map_or(0,|g|g.scroll));
+        for t in &a.tab{w.flag(t.split);w.flag(t.hidden);w.n(t.active);w.n(t.previous_active);w.flag(t.preview_mode==PreviewMode::Player);w.pane(&t.left);w.flag(t.right.is_some());if let Some(p)=&t.right{w.pane(p);}}
+        // Optional tagged tail: legacy sessions without a tail remain readable.
+        let flags:Vec<bool>=a.tab.iter().map(|t|t.split&&t.split_restore_hidden).collect();
+        write_split_tail(&mut w,&flags);
+        w.0
+    }
+    fn write_split_tail(w:&mut Writer,flags:&[bool]){
+        if flags.iter().any(|&v|v){w.0.extend_from_slice(b"SPL1");for &v in flags{w.flag(v);}}
+    }
+    fn read_split_tail(r:&mut Reader<'_>,tabs:&mut [TabState])->Option<()>{
+        if r.0.is_empty(){return Some(());}
+        if r.bytes(4)?!=b"SPL1"{return None;}
+        for t in tabs{let hidden=r.flag()?;if hidden&&!t.split{return None;}t.split_restore_hidden=hidden;}
+        r.0.is_empty().then_some(())
+    }
+    fn decode(data:&[u8])->Option<State>{
+        if data.len()>LIMIT||!data.starts_with(MAGIC){return None;}let mut r=Reader(&data[MAGIC.len()..]);let count=r.bounded(64)?;if count==0{return None;}let current=r.bounded(count-1)?;let sidebar=r.flag()?;let focus=r.bounded(2)?;let bookmark_cursor=r.n()?;let bookmark_scroll=r.n()?;
+        let mut weights=[None;2];for w in &mut weights{if r.flag()?{let mut a=[0;4];for v in &mut a{*v=r.bounded(20000)? as i32;if *v==0{return None;}}if !(a.iter().all(|&n|n<=10000)||a.iter().all(|&n|n>10000)){return None;}*w=Some(a);}}
+        let volume=f32::from_bits(r.n()? as u32);if !volume.is_finite()||!(0.0..=1.0).contains(&volume){return None;}let muted=r.flag()?;let full_music=r.flag()?;let gallery=r.flag()?;let gallery_scroll=r.n()?;let mut tabs=Vec::with_capacity(count);
+        for _ in 0..count{let split=r.flag()?;let hidden=r.flag()?;let active=r.bounded(1)?;let previous=r.bounded(1)?;let mode=if r.flag()?{PreviewMode::Player}else{PreviewMode::Files};let left=r.pane()?;let right=if r.flag()?{Some(r.pane()?)}else{None};tabs.push(TabState{left,right,split,hidden,split_restore_hidden:false,active,previous,mode});}
+        read_split_tail(&mut r,&mut tabs)?;Some(State{tabs,current,sidebar,focus,bookmark_cursor,bookmark_scroll,weights,volume,muted,full_music,gallery,gallery_scroll})
+    }
+    pub(super) fn save(a:&App)->io::Result<()>{let f=path().ok_or_else(invalid)?;let data=encode(a);if data.len()>LIMIT{return Err(invalid());}fs::create_dir_all(f.parent().ok_or_else(invalid)?)?;let tmp=f.with_extension(format!("{}.tmp",std::process::id()));let result:io::Result<()>=(||{let mut out=fs::File::create(&tmp)?;out.write_all(&data)?;out.sync_all()?;drop(out);fs::rename(&tmp,&f)})();if result.is_err(){let _=fs::remove_file(&tmp);}result}
+    pub(super) fn restore(a:&mut App){
+        let Some(f)=path()else{return;};let Ok(file)=fs::File::open(f)else{return;};let mut data=Vec::new();if file.take((LIMIT+1)as u64).read_to_end(&mut data).is_err(){return;}let Some(s)=decode(&data)else{a.status="Session unreadable; using default folder".into();return;};
+        a.tab=s.tabs.into_iter().map(TabState::restore).collect();a.current=s.current;a.sidebar=s.sidebar;a.focus=if s.focus==2&&s.sidebar{2}else if s.focus<2&&(a.file_slot(s.focus)||a.preview_slot()==Some(s.focus)){s.focus}else{a.active()};a.bookmark_cursor=s.bookmark_cursor.min(a.bookmarks.len().saturating_sub(1));a.bookmark_scroll=s.bookmark_scroll.min(a.bookmarks.len().saturating_sub(1));a.column_weights=s.weights;a.volume=s.volume;a.muted=s.muted;
+        // Keep media audio opt-in: existing music library resumes on Play.
+        a.music.visible=s.full_music;if a.music.visible{a.music.init();}else if s.gallery&&!a.t().pane(a.active()).archived{a.gallery=Some(Gallery::new(a.hwnd));a.sync_gallery();if let Some(g)=a.gallery.as_mut(){g.scroll=s.gallery_scroll;}a.sync_gallery();}
+        let l=a.layout();let t=a.tm();t.left.scroll=t.left.scroll.min(t.left.entries.len().saturating_sub(l.rows(0)));if let Some(p)=t.right.as_mut(){p.scroll=p.scroll.min(p.entries.len().saturating_sub(l.rows(1)));}
+    }
+    #[cfg(test)]mod tests{use super::*;
+        #[test]fn session_pane_roundtrip(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");let mut p=Pane::new(root.clone());p.folders_first=false;p.sort(Column::Name);p.set_filter(".zip");p.select(0,false,false);p.back.push(root.clone());p.forward.push(root.clone());let mut w=Writer(vec![]);w.pane(&p);let state=Reader(&w.0).pane().unwrap();let q=state.restore();assert_eq!(q.path,p.path);assert_eq!(q.column,p.column);assert_eq!(q.descending,p.descending);assert_eq!(q.filter,p.filter);assert_eq!(q.selected(),p.selected());assert_eq!(q.back,p.back);assert_eq!(q.forward,p.forward);assert!(!q.folders_first);for n in 0..w.0.len(){assert!(Reader(&w.0[..n]).pane().is_none());}println!("SESSION PANE ROUNDTRIP PASS");}
+        #[test]fn session_multi_tab_codec(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");let p=Pane::new(root.clone());let mut w=Writer(MAGIC.to_vec());w.n(2);w.n(1);w.flag(true);w.n(2);w.n(1);w.n(0);w.flag(true);for n in [1000,2000,3000,4000]{w.n(n);}w.flag(true);for n in [10300,10100,10120,10180]{w.n(n);}w.n(0.75f32.to_bits()as usize);w.flag(true);w.flag(false);w.flag(true);w.n(3);for i in 0..2{w.flag(i==1);w.flag(false);w.n(i);w.n(i);w.flag(false);w.pane(&p);w.flag(i==1);if i==1{w.pane(&p);}}let st=decode(&w.0).unwrap();assert_eq!(st.current,1);assert_eq!(st.tabs.len(),2);assert_eq!(st.weights[0],Some([1000,2000,3000,4000]));assert_eq!(st.weights[1],Some([10300,10100,10120,10180]));assert!(st.gallery);assert!(st.tabs[1].split);assert_eq!(st.tabs[1].active,1);assert_eq!(st.tabs[1].right.as_ref().unwrap().path,root);for n in 0..w.0.len(){assert!(decode(&w.0[..n]).is_none());}assert!(!st.tabs[1].split_restore_hidden);let base=w.0.len();write_split_tail(&mut w,&[false,true]);let restored=decode(&w.0).unwrap().tabs.pop().unwrap().restore();assert!(restored.split&&restored.split_restore_hidden);let mut restored=restored;restored.toggle_split();assert!(restored.hidden&&!restored.split);for n in base+1..w.0.len(){assert!(decode(&w.0[..n]).is_none());}println!("SESSION SPLIT VISIBILITY PASS");println!("SESSION MULTI TAB CODEC PASS");}
+    }
+}
+
+#[cfg(test)]mod gallery_drag_tests{use super::*;#[test]fn gallery_selection_excludes_non_media(){let root=std::env::temp_dir().join(format!("aurora-gallery-drag-{}",std::process::id()));fs::create_dir_all(&root).unwrap();for name in ["a.png","b.mp4","c.txt"]{fs::write(root.join(name),b"test").unwrap();}let mut p=Pane::new(root.clone());p.selection=(0..p.entries.len()).collect();retain_gallery_selection(&mut p);let paths=p.selected();assert_eq!(paths.len(),2);assert!(paths.iter().all(|p|is_image(p)||is_video(p)));fs::remove_dir_all(root).unwrap();println!("GALLERY DRAG MEDIA SELECTION PASS");}}
+
+#[cfg(test)]
+mod split_visibility_tests {
+    use super::*;
+    #[test]
+    fn restores_prior_panel_and_focus() {
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        for hidden in [false,true] {
+            for mode in [PreviewMode::Files,PreviewMode::Player] {
+                for active in [0,1] {
+                    let mut t=Tab::new(root.clone());
+                    t.right=Some(Pane::new(root.clone()));
+                    t.active=active;t.hidden=hidden;t.preview_mode=mode;
+                    for _ in 0..2 {
+                        t.toggle_split();assert!(t.split&&!t.hidden);
+                        assert!(aurora_explorer::preview_slot(t.split,t.hidden,t.active).is_none());
+                        t.active=1-active;
+                        t.toggle_split();assert!(!t.split);assert_eq!(t.hidden,hidden);assert_eq!(t.active,active);assert!(t.preview_mode==mode);
+                        assert_eq!(aurora_explorer::preview_slot(t.split,t.hidden,t.active),if hidden{None}else{Some(1-active)});
+                        assert!(t.right.is_some());
+                    }
+                }
+            }
+        }
+        println!("SPLIT PREVIEW VISIBILITY PASS");
+    }
+}
+
+#[cfg(test)]mod explorer_font_tests{
+    use super::*;
+    #[test]fn bounds_and_storage(){
+        assert_eq!(list_font_step(LIST_FONT_MIN,-1),LIST_FONT_MIN);assert_eq!(list_font_step(LIST_FONT_MAX,1),LIST_FONT_MAX);
+        assert_eq!(list_font_step(LIST_FONT_DEFAULT,1),18);assert_eq!(list_font_step(LIST_FONT_DEFAULT,-1),16);
+        for invalid in ["", "12", "26", "-1", "17.5", "bad"]{assert_eq!(parse_list_font(invalid),None);}
+        let root=std::env::temp_dir().join(format!("aurora-font-pref-{}",std::process::id()));let p=root.join("size.txt");
+        for size in LIST_FONT_MIN..=LIST_FONT_MAX{write_list_font(&p,size).unwrap();assert_eq!(parse_list_font(&fs::read_to_string(&p).unwrap()),Some(size));}
+        fs::remove_dir_all(root).unwrap();println!("EXPLORER FONT PERSISTENCE PASS");
+    }
+    #[test]fn keyboard_font_shortcuts(){
+        for k in [0xbb,0x6b,0xbd,0x6d,0x41,0x25,0x27]{
+            for ctrl in [false,true]{for shift in [false,true]{for alt in [false,true]{for central in [false,true]{
+                let expected=if ctrl&&!alt&&central{match k{0xbb|0x6b=>Some(1),0xbd|0x6d if !shift=>Some(-1),_=>None}}else{None};
+                assert_eq!(list_font_shortcut(k,ctrl,shift,alt,central),expected);
+            }}}}
+        }
+        assert_eq!(list_font_step(17,list_font_shortcut(0xbb,true,false,false,true).unwrap()),18);
+        assert_eq!(list_font_step(17,list_font_shortcut(0xbd,true,false,false,true).unwrap()),16);
+        println!("EXPLORER FONT SHORTCUTS PASS");
+    }
+    #[test]fn shared_row_geometry(){
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");let pane=Pane::new(root);
+        assert!(!pane.entries.is_empty());
+        for scale in [96,120,144,168,192,240]{for size in LIST_FONT_MIN..=LIST_FONT_MAX{
+            let l=Layout{side:Rect::default(),left:Rect::new(10,10,900,600),right:Rect::new(920,10,900,600),tabs:Rect::default(),scale,hscroll:[false;2],list_font_size:size};
+            assert_eq!(l.row(0),l.u(ROW+size-LIST_FONT_DEFAULT));assert_eq!(l.row(1),l.row(0));assert_eq!(l.rows(0),l.rows(1));
+            for i in 0..2{let d=l.data(i);assert_eq!(d.top,l.pane(i).top+l.u(HEADER)+l.row(i));assert_eq!(l.hit(i,d.left,d.top,&pane),Some(0));assert_eq!(l.hit(i,d.left,d.top-1,&pane),None);for n in 0..l.rows(i).min(pane.entries.len()){let y=d.top+n as i32*l.row(i);assert_eq!(l.hit(i,d.left,y,&pane),Some(n));assert_eq!(l.hit(i,d.left,y+l.row(i)-1,&pane),Some(n));}assert_eq!(l.path(i).left,l.nav(i,l.nav_count(i)-1).right);}
+        }}println!("EXPLORER FONT GEOMETRY PASS");println!("SHARED EXPLORER FONT GEOMETRY PASS");
+    }
+}
+
+#[cfg(test)] mod optimization_paint_tests {use super::*;#[test]fn dirty_bounds(){let r=Rect::new(0,0,1200,800);for p in [Rect::new(10,20,100,80),Rect::new(-10,-10,100,100),Rect::new(1190,790,100,100),Rect::default()]{let q=paint_region(r,p);assert!(q.w()>0&&q.h()>0&&q.left>=0&&q.top>=0&&q.right<=r.right&&q.bottom<=r.bottom);}let q=paint_region(r,Rect::new(10,20,100,80));assert_eq!((q.left,q.top,q.w(),q.h()),(10,20,100,80));println!("OPT DIRTY REGION PASS");}}

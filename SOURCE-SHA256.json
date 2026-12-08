@@ -1,0 +1,234 @@
+﻿[
+    {
+        "SHA256":  "0A06D553F8E3624D9F2A8C587C1D6E477C157AC874827751C19271C9D417B5A7",
+        "Path":  "Cargo.lock"
+    },
+    {
+        "SHA256":  "5888A1B527085C6F87F3C29B4FF0E94DCB66F1A65EA9D8BF401F3F2939898A6B",
+        "Path":  "Cargo.toml"
+    },
+    {
+        "SHA256":  "E1299D090757F9D76E6AC79AFF321A1F2B38C2AF7F9F67063E688C7CA82AB6CB",
+        "Path":  "fixtures/aurora-rg.flac"
+    },
+    {
+        "SHA256":  "4AF6B9FC16B983DE10D3FC4C1DE7F1FC66E8FDA3737F238B51E3E599243DD499",
+        "Path":  "fixtures/aurora-rg.mp3"
+    },
+    {
+        "SHA256":  "87F23AC1863D44D4C30C7E9B80ADB2DDEFCA30316B2D654A5433D21498DD7311",
+        "Path":  "fixtures/aurora-tone-2.mp3"
+    },
+    {
+        "SHA256":  "2DC3727B1106FBA4B584E169F9652A10ACF6403123C66C3C1D559E8223C66704",
+        "Path":  "fixtures/aurora-tone-3.flac"
+    },
+    {
+        "SHA256":  "2D9C38FD1CB84C7B37E68500DC6CCC8CDCA57A5489D93D25BBF90BE900DC1F20",
+        "Path":  "fixtures/aurora-tone.wav"
+    },
+    {
+        "SHA256":  "C95BBE4F8E865FC8D0B720E476581B2FF2C2628CCB480F2BDB4B72F4ED6EA38C",
+        "Path":  "fixtures/browse-media.zip"
+    },
+    {
+        "SHA256":  "4E4B6BA6BB0AB9F24E59924AF6DD49676DDDE503EF1CD8298A6176F3F9B45226",
+        "Path":  "fixtures/browse.7z"
+    },
+    {
+        "SHA256":  "DA26688CCD02B015B3DBBA727AE3AAD00DA37DA1109DDEF215A0814AD7A994A9",
+        "Path":  "fixtures/browse.zip"
+    },
+    {
+        "SHA256":  "3B3AF351177E19B7C628F2520975791D365E7520F96634FA600100AF8CE01E14",
+        "Path":  "fixtures/direct-flac-16.flac"
+    },
+    {
+        "SHA256":  "B672E7B4959AF84732FF8B408C1511EE5381D65CEB31B4A1F5854E03D59223A9",
+        "Path":  "fixtures/direct-flac-16.pcm"
+    },
+    {
+        "SHA256":  "FE5C43D4F0024B8142F0E09807A3C257D14CE31E3EBA383CB6C0C54602E28E28",
+        "Path":  "fixtures/direct-flac-24.flac"
+    },
+    {
+        "SHA256":  "110AB159141D9E51E60CA24A36E2649F0D3F0F3FC871CB1D112C3443DF5366B9",
+        "Path":  "fixtures/direct-flac-24.pcm"
+    },
+    {
+        "SHA256":  "9F1B192836103641411CC79F7B4232A52EFAD43A7FF8745B9DD96A24757FBF38",
+        "Path":  "fixtures/exclusive-24.wav"
+    },
+    {
+        "SHA256":  "AA5AE658297E9072DA8D57CA7A116D3980DCD3D4503685D456669392D8FA17D9",
+        "Path":  "fixtures/exclusive-32.wav"
+    },
+    {
+        "SHA256":  "0ED496996B28F505DAC27AA9C3410EF470E0A5ED9FB1E9F5696B18FE3D018D5D",
+        "Path":  "fixtures/long-preview.ps1"
+    },
+    {
+        "SHA256":  "51EE81817A86C04C87AE596AC770A0DCD032D1131AAFDF24E238BE09EDB1997D",
+        "Path":  "fixtures/native-a.wav"
+    },
+    {
+        "SHA256":  "C43E0F21A71F914BA5ADCC79796BF1479686394C5ABF74A039DA1D956B9FF899",
+        "Path":  "fixtures/native-b.wav"
+    },
+    {
+        "SHA256":  "367FABD2E6C27A111B951E566680F3ADDDE5D81E391EA7271EA2E5C3138C2D16",
+        "Path":  "fixtures/native-reference.pcm"
+    },
+    {
+        "SHA256":  "325EB28B8121844BF11B837703F81C3243D30A62BF0590F481D6BFEFAFD4744E",
+        "Path":  "fixtures/processed-48.flac"
+    },
+    {
+        "SHA256":  "3D54783B7D74E66272399EC3E7CB5566AA76195A47ECAFFC941AF20F324750C0",
+        "Path":  "fixtures/processed-48.m4a"
+    },
+    {
+        "SHA256":  "AF196F8E452460EBF14E8F3DCDC3746245B36A8598B9E4986BC7BB1A08AD2433",
+        "Path":  "fixtures/processed-48.mp3"
+    },
+    {
+        "SHA256":  "2C5B0902305A95E4B9EB43C0BEA68BF77B6C9C0840DBFB72954718203EC3A02E",
+        "Path":  "fixtures/resample-44100-stereo.wav"
+    },
+    {
+        "SHA256":  "6084E59916BA17D4655B21C36DBC5B9AA64E85F0F38532D358CCB182A33E228E",
+        "Path":  "fixtures/resample-44100.wav"
+    },
+    {
+        "SHA256":  "91F8CA44E16FC5C0A3E035F712DE44DEE5B09C2CC4C7FC93130CF946A39EC83A",
+        "Path":  "fixtures/resample-96000.wav"
+    },
+    {
+        "SHA256":  "E9273655EC6D1CFAD46D5D87CDF25FA7ACFADD9ECF28D7A15D83D81F8106D82B",
+        "Path":  "fixtures/sample-2.mp4"
+    },
+    {
+        "SHA256":  "162437A0A3402C7676817C022696F0441006EF9D4E87B87E99BF13CF4FBE051A",
+        "Path":  "fixtures/sample-2.png"
+    },
+    {
+        "SHA256":  "E983A33E964EBFD7B5EAC4B6DBF6A59FBFCC087496D86DF77A66AF708B6D25C1",
+        "Path":  "fixtures/sample.mp4"
+    },
+    {
+        "SHA256":  "FE41626B320A5090CF9D8D7EA3B9512FB02A879E4590A1E210A1FCA749E21102",
+        "Path":  "fixtures/sample.png"
+    },
+    {
+        "SHA256":  "4B8C68E2604CD2C6E18035A5557FA2D0E54697E484AF5FDA296940C37BD8993E",
+        "Path":  "src/app.rs"
+    },
+    {
+        "SHA256":  "EEC87E30D3AD9301EA78579C50CE8752593D64DF85469DEEB3744A26DDCAA9D3",
+        "Path":  "src/archive.rs"
+    },
+    {
+        "SHA256":  "736AE09A52ECFB8BC0139DF3B1C3D96525DA3A5633467A0F546E53247FF65098",
+        "Path":  "src/dialog.rs"
+    },
+    {
+        "SHA256":  "A8B762236EB24311FE5EA1513CBA1A7500E24668BB0E5F652D4F9EFDF7F73CE4",
+        "Path":  "src/drag_drop.rs"
+    },
+    {
+        "SHA256":  "2FCDD66E8C9F18ACE2636EB020A3D242C77061793E901A41030EB34F15F207AF",
+        "Path":  "src/edit_theme.rs"
+    },
+    {
+        "SHA256":  "0B45E88FF70F04B9AEF86BBEF3788BB815975C9B5FB412982CC6445E44903B14",
+        "Path":  "src/gallery.rs"
+    },
+    {
+        "SHA256":  "0139EEA728CF33AAD44C7CA9B3A34403282F073E24D233888BE4680375C60D06",
+        "Path":  "src/lib.rs"
+    },
+    {
+        "SHA256":  "CA4903B6C8798D92E2A1C6536F5DDC9B6B8A754E148A222FE2FED5E877593FBA",
+        "Path":  "src/main.rs"
+    },
+    {
+        "SHA256":  "7AE40C0C5A1E623F19A38E06B5B849F0E4C9A5B016AFA0ED91BC80F014688A43",
+        "Path":  "src/music.rs"
+    },
+    {
+        "SHA256":  "E757A5BEFE5B0673B527DD1AF8333840AF0D3A1517ABBB3BA7E98C2405A11B72",
+        "Path":  "src/music_decode.rs"
+    },
+    {
+        "SHA256":  "185C6C585F1CA5E7EA8AB21556245D264581D916BD6E66DF38AB220554164DF1",
+        "Path":  "src/music_eq.rs"
+    },
+    {
+        "SHA256":  "18BE765D0CD450BF7B1FCBAC4D2170D3CE2219507C7E594A147E4F608754A658",
+        "Path":  "src/music_eq_mft.rs"
+    },
+    {
+        "SHA256":  "4A17DF47DCB4B33F0E28AB7DD6388066F833945EB17DD96756AC51B08F342AFD",
+        "Path":  "src/music_eq_ui.rs"
+    },
+    {
+        "SHA256":  "A9223CEC8A3574E4160D91CC883A275E3CC4CF885641E398396B0FCB9EEE0313",
+        "Path":  "src/music_fade.rs"
+    },
+    {
+        "SHA256":  "1F45E91C41ECC158B687EDE44408292F4843EA7CF152606065A5F3F676407182",
+        "Path":  "src/music_model.rs"
+    },
+    {
+        "SHA256":  "2F8FC9DEEA1DC9C235C5876A9413962AEBD0F7C2A865ACFF06AE12934878F357",
+        "Path":  "src/music_rg.rs"
+    },
+    {
+        "SHA256":  "E32E1F31D62F51857430495DF2E53D6501CC0344E103DF0EB14AA090D4BE68D1",
+        "Path":  "src/music_smtc.rs"
+    },
+    {
+        "SHA256":  "666B5DA738A9F8F4C1A0C1B9130CDA0D9E477892707D0FEE6F6CCCD24CB5C936",
+        "Path":  "src/music_visual.rs"
+    },
+    {
+        "SHA256":  "D036335D68190BDBBB21DE69C441F25D448C13F228EDD7869C9C6DBB1E74CB9F",
+        "Path":  "src/native_audio.rs"
+    },
+    {
+        "SHA256":  "CADF62799EADE0064E1E33C0B182BF67B40FBD6C4F32CD3129F318C9949B7D14",
+        "Path":  "src/native_control.rs"
+    },
+    {
+        "SHA256":  "36C3FCA31665D28F29B5EE4734CAE55E140626B2D5B4DE767153972F35F910F6",
+        "Path":  "src/native_devices.rs"
+    },
+    {
+        "SHA256":  "DE7F678AB76DC511AEECF749D80B09959AABD07EE5C33111F9F9504E80EFB48A",
+        "Path":  "src/native_exclusive.rs"
+    },
+    {
+        "SHA256":  "528890823340D3FB847E09ECED35C5EBC8C3578673CF59D24990C33641AA03E5",
+        "Path":  "src/native_mix.rs"
+    },
+    {
+        "SHA256":  "A5E73833D69A873D14CBA477B7CB10E6667103B8EE456F824FCAC54B90AD5C5E",
+        "Path":  "src/native_resample.rs"
+    },
+    {
+        "SHA256":  "5C83BA796CBFCEB2FC11F9237558F5FA947F0DB89AFCC9EFF3FE55A0A306DAD0",
+        "Path":  "src/text_view.rs"
+    },
+    {
+        "SHA256":  "2C3A46DC5DC9780AF2FB66D0DABC0D9E4893D4D85BA23F411DA5E5BB32A3C3EF",
+        "Path":  "src/transport_icons.rs"
+    },
+    {
+        "SHA256":  "9D4E029413C43B3659D0EA4610EC0A7412888701DB88ADF835EA3BDBCCFF611A",
+        "Path":  "src/video.rs"
+    },
+    {
+        "SHA256":  "1AF827A739C8B6EC186EDBAC020C474B1E07C541A9982C101EA83BDB7672F65B",
+        "Path":  "src/win.rs"
+    }
+]
