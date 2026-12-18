@@ -1,4 +1,4 @@
-# Aurora Explorer — 0.7.1
+# Aurora Explorer — 0.7.2
 
 Native Rust file manager for Windows x64 with tabs, split panes, archive browsing, gallery, music player, WASAPI playback, EQ, SMTC and internet radio. Independent of Aurora WM and Zen Browser.
 
