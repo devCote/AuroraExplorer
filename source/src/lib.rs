@@ -6,6 +6,23 @@ pub struct Entry { pub path: PathBuf, pub name: String, pub dir: bool, pub kind:
 impl Entry {
     pub fn read(path: PathBuf) -> io::Result<Self> {
         let meta = fs::metadata(&path)?;
+        Ok(Self::from_metadata(path, meta))
+    }
+    fn from_dir_entry(entry: fs::DirEntry) -> io::Result<Self> {
+        let path = entry.path();
+        // On Windows DirEntry::metadata uses the directory enumeration data.
+        // Preserve the old follow-link behavior for reparse points.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let meta = entry.metadata()?;
+            if meta.file_attributes() & 0x400 != 0 { return Self::read(path); }
+            Ok(Self::from_metadata(path, meta))
+        }
+        #[cfg(not(windows))]
+        Self::read(path)
+    }
+    fn from_metadata(path: PathBuf, meta: fs::Metadata) -> Self {
         let dir = meta.is_dir();
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         let kind = if dir { "Folder".into() } else { path.extension().map(|x|x.to_string_lossy().to_lowercase()).filter(|x|!x.is_empty()).unwrap_or_else(||"File".into()) };
@@ -13,7 +30,7 @@ impl Entry {
         let hidden = { use std::os::windows::fs::MetadataExt; meta.file_attributes() & 0x2 != 0 };
         #[cfg(not(windows))]
         let hidden = false;
-        Ok(Self {path,name,dir,kind,bytes:meta.len(),modified:meta.modified().ok(),hidden})
+        Self {path,name,dir,kind,bytes:meta.len(),modified:meta.modified().ok(),hidden}
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -22,7 +39,7 @@ pub enum Column { Name, Kind, Size, Modified }
 pub struct Pane { pub path: PathBuf, pub archived: bool, pub entries: Vec<Entry>, pub selection: BTreeSet<usize>, pub cursor: Option<usize>, pub anchor: Option<usize>, pub scroll: usize, pub column: Column, pub descending: bool, pub folders_first: bool, pub back: Vec<PathBuf>, pub forward: Vec<PathBuf>, pub error: String, pub filter: String, unfiltered: Option<Vec<Entry>> }
 impl Pane {
     pub fn new(path: PathBuf) -> Self { let mut p = Self {path,archived:false,entries:vec![],selection:BTreeSet::new(),cursor:None,anchor:None,scroll:0,column:Column::Modified,descending:true,folders_first:true,back:vec![],forward:vec![],error:String::new(),filter:String::new(),unfiltered:None}; if let Err(e)=p.refresh(){p.error=e.to_string();} p }
-    fn load(path:&Path)->io::Result<Vec<Entry>> { if archive::location(path).is_some(){return archive::list(path);} Ok(fs::read_dir(path)?.filter_map(Result::ok).filter_map(|x|Entry::read(x.path()).ok()).collect()) }
+    fn load(path:&Path)->io::Result<Vec<Entry>> { if archive::location(path).is_some(){return archive::list(path);} Ok(fs::read_dir(path)?.filter_map(Result::ok).filter_map(|x|Entry::from_dir_entry(x).ok()).collect()) }
     fn sort_inner(&mut self){ let c=self.column; let d=self.descending; let folders_first=self.folders_first;
         if c==Column::Name {
             // Sort indices with one folded key per entry, then reorder in-place.
@@ -346,4 +363,18 @@ pub fn independent_resize(mut widths:[i32;4],boundary:usize,delta:i32,dpi:i32)->
  for folders in [false,true]{for desc in [false,true]{let mut expected=entries.clone();expected.sort_by(|a,b|{if folders{let v=b.dir.cmp(&a.dir);if v!=std::cmp::Ordering::Equal{return v;}}let v=a.name.to_lowercase().cmp(&b.name.to_lowercase());(if desc{v.reverse()}else{v}).then_with(||a.name.cmp(&b.name))});let mut p=Pane::new(std::env::temp_dir());p.entries=entries.clone();p.folders_first=folders;p.column=Column::Name;p.descending=desc;p.sort_inner();assert!(p.entries.iter().map(|e|&e.path).eq(expected.iter().map(|e|&e.path)));}}
  for count in [0,1,31,32,100,257]{let selected=entries.iter().take(count).map(|e|e.path.clone()).collect::<Vec<_>>();let expected=entries.iter().enumerate().filter(|(_,e)|selected.contains(&e.path)).map(|(i,_)|i).collect::<BTreeSet<_>>();assert_eq!(restore_selection(&entries,&selected),expected);}println!("OPT SORT SELECTION EXACT PASS");}
  #[test] fn extension_equivalence(){for name in ["x.PNG","x.Mp4","x.FLAC","x.Ps1",".jpg","x.😀","x.İCO","x","x."]{let p=Path::new(name);let e=ext(p);assert_eq!(extension_is(p,&["png","mp4","flac","ps1","ico"]),matches!(e.as_str(),"png"|"mp4"|"flac"|"ps1"|"ico"));}println!("OPT EXTENSION EXACT PASS");}
+}
+
+#[cfg(test)] mod directory_enumeration_tests {
+    use super::*;
+    #[test] fn directory_entry_matches_direct_read() {
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        for item in fs::read_dir(root).unwrap() {
+            let item=item.unwrap();
+            let direct=Entry::read(item.path()).unwrap();
+            let fast=Entry::from_dir_entry(item).unwrap();
+            assert_eq!((fast.path,fast.name,fast.dir,fast.kind,fast.bytes,fast.modified,fast.hidden),
+                (direct.path,direct.name,direct.dir,direct.kind,direct.bytes,direct.modified,direct.hidden));
+        }
+    }
 }

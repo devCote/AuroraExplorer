@@ -8,10 +8,7 @@ use std::{path::{Path,PathBuf},fs::{self,File},io::{Read,Seek,SeekFrom},sync::mp
 const BG:u32=0x0e0e0e;const LINE:u32=0x242424;const TXT:u32=0xe6e6e6;const DIM:u32=0x9a9a9a;const CYAN:u32=0x67e8f9;const SEL:u32=0x1c3c44;
 pub const WM_MUSIC_DATA:u32=0x8009;pub const MUSIC_TIMER:usize=0xA601;pub const VISUAL_TIMER:usize=0xA602;pub const RADIO_TIMER:usize=0xA603;pub const RADIO_VISUAL_TIMER:usize=0xA604;
 #[link(name="user32")]extern "system"{fn SetTimer(h:H,id:usize,ms:u32,cb:usize)->usize;fn KillTimer(h:H,id:usize)->i32;fn IsIconic(h:H)->i32;fn IsWindowVisible(h:H)->i32;fn GetCursorPos(p:*mut Point)->i32;}
-#[link(name="comdlg32")]extern "system"{fn GetOpenFileNameW(o:*mut OpenFile)->i32;}
-#[repr(C)]struct OpenFile{size:u32,owner:H,instance:H,filter:*const u16,custom:*mut u16,max_custom:u32,index:u32,file:*mut u16,max_file:u32,title_file:*mut u16,max_title:u32,initial:*const u16,title:*const u16,flags:u32,offset:u16,ext:u16,default_ext:*const u16,custom_data:isize,hook:usize,template:*const u16,reserved:*mut c_void,reserved2:u32,flags_ex:u32}
-#[cfg(test)]mod abi{use super::*;#[test]fn openfile_size(){assert_eq!(std::mem::size_of::<OpenFile>(),152);}}
-pub unsafe fn choose_files(hwnd:H,folder:&Path)->Vec<PathBuf>{let mut b=vec![0u16;65536];let filter:Vec<u16>="Audio files\0*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.opus;*.wma;*.aiff;*.alac;*.ape;*.mka;*.ac3\0All files\0*.*\0\0".encode_utf16().collect();let initial=pathw(folder);let title=wide("Add music to Aurora");let mut o:OpenFile=std::mem::zeroed();o.size=std::mem::size_of::<OpenFile>()as u32;o.owner=hwnd;o.filter=filter.as_ptr();o.index=1;o.file=b.as_mut_ptr();o.max_file=b.len()as u32;o.initial=initial.as_ptr();o.title=title.as_ptr();o.flags=0x80000|0x200|0x1000|0x800|0x8|0x4; if GetOpenFileNameW(&mut o)==0{return vec![];}use std::os::windows::ffi::OsStringExt;let parts:Vec<_>=b.split(|&c|c==0).take_while(|x|!x.is_empty()).map(std::ffi::OsString::from_wide).collect();if parts.len()==1{vec![PathBuf::from(&parts[0])]}else if parts.len()>1{let dir=PathBuf::from(&parts[0]);parts.iter().skip(1).map(|n|dir.join(n)).collect()}else{vec![]}}
+pub unsafe fn choose_files(hwnd:H,folder:&Path)->Vec<PathBuf>{crate::dialog::choose_music_files(hwnd,folder)}
 fn store_path()->Option<PathBuf>{std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("AuroraExplorer").join("music-v1.txt"))}
 fn name(p:&Path)->String{p.file_stem().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()}
 fn clock(t:i64)->String{let s=t.max(0)/10_000_000;format!("{:02}:{:02}",s/60,s%60)}
@@ -173,7 +170,7 @@ mod radio_metadata {
   let tail=url.strip_prefix("https://")?;let (host,path)=tail.split_once('/')?;
   if !host.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'-'){return None;}
   let deadline=Instant::now()+Duration::from_secs(10);
-  let session=Handle::new(WinHttpOpen(wide("Aurora Radio/0.7.2").as_ptr(),4,std::ptr::null(),std::ptr::null(),0))?;
+  let session=Handle::new(WinHttpOpen(wide("Aurora Radio/0.7.3").as_ptr(),4,std::ptr::null(),std::ptr::null(),0))?;
   if WinHttpSetTimeouts(session.0,3000,3000,3000,3000)==0{return None;}
   let conn=Handle::new(WinHttpConnect(session.0,wide(host).as_ptr(),443,0))?;
   let req=Handle::new(WinHttpOpenRequest(conn.0,wide("GET").as_ptr(),wide(&format!("/{path}")).as_ptr(),std::ptr::null(),std::ptr::null(),std::ptr::null(),0x00800000))?;

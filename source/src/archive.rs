@@ -183,3 +183,93 @@ pub fn materialize_many(paths:&[PathBuf])->io::Result<Vec<PathBuf>>{
  #[cfg(windows)]#[test]fn real_archive_extract(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");for name in ["browse.zip","browse.7z"]{let p=root.join(name).join("hello.txt");let f=materialize(&p).unwrap();assert_eq!(f.file_name().unwrap(),"hello.txt");assert_eq!(fs::read(&f).unwrap().as_slice(),b"hello");assert_eq!(materialize(&p).unwrap(),f);assert!(materialize(&root.join(name).join("folder")).is_err());}let zip=root.join("browse-media.zip");for name in ["sample.mp4","sample.png","long-preview.ps1"]{let f=materialize(&zip.join("media").join(name)).unwrap();assert_eq!(fs::read(&f).unwrap(),fs::read(root.join(name)).unwrap());if name.ends_with("ps1"){assert!(!crate::read_text_page(&f,0).unwrap().text.is_empty());}}println!("REAL ZIP AND 7Z MEMBER EXTRACTION PASS");}
  #[cfg(windows)]#[test]fn real_archive_listing(){let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");for n in ["browse.zip","browse.7z"]{let p=root.join(n);invalidate();let mut pane=crate::Pane::new(p.clone());assert!(pane.error.is_empty(),"{n}: {}",pane.error);assert!(pane.entries.iter().any(|e|e.name=="folder"&&e.dir));assert!(pane.entries.iter().any(|e|e.name=="hello.txt"&&!e.dir));pane.navigate(p.join("folder")).unwrap();assert!(pane.entries.iter().any(|e|e.name=="nested.txt"));pane.history(true).unwrap();assert_eq!(pane.path,p);pane.history(false).unwrap();assert_eq!(pane.path,p.join("folder"));}println!("REAL ZIP AND 7Z NAVIGATION PASS");}
 }
+
+// ZIP creation reuses the bundled Windows archive backend. A completed archive
+// is published with an atomic, no-replace move; partial files stay in a private
+// staging directory next to the inputs, on the same volume.
+#[cfg(windows)]
+fn zip_source_kind(path:&Path)->io::Result<bool>{
+ use std::os::windows::fs::MetadataExt;
+ let meta=fs::symlink_metadata(path)?;
+ if meta.file_attributes()&0x400!=0||(!meta.is_file()&&!meta.is_dir()){
+  return Err(err(format!("Cannot compress links, junctions or special items: {}",path.display())));
+ }
+ Ok(meta.is_dir())
+}
+#[cfg(windows)]
+fn zip_check_tree(path:&Path)->io::Result<bool>{
+ let dir=zip_source_kind(path)?;
+ if dir{
+  let mut todo=vec![fs::read_dir(path)?];
+  while let Some(iter)=todo.last_mut(){
+   match iter.next(){
+    Some(item)=>{let item=item?;let p=item.path();if zip_source_kind(&p)?{todo.push(fs::read_dir(p)?);}},
+    None=>{todo.pop();}
+   }
+  }
+ }
+ Ok(dir)
+}
+#[cfg(windows)]
+fn zip_publish(temp:&Path,dest:&Path)->io::Result<()>{
+ use std::os::windows::ffi::OsStrExt;
+ #[link(name="kernel32")]extern "system"{fn MoveFileExW(source:*const u16,target:*const u16,flags:u32)->i32;}
+ let a:Vec<u16>=temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+ let b:Vec<u16>=dest.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+ if unsafe{MoveFileExW(a.as_ptr(),b.as_ptr(),0)}!=0{Ok(())}else{Err(io::Error::last_os_error())}
+}
+#[cfg(windows)]
+struct ZipStage(PathBuf);
+#[cfg(windows)]
+impl Drop for ZipStage{fn drop(&mut self){let _=fs::remove_file(self.0.join("payload.zip"));let _=fs::remove_dir(&self.0);}}
+#[cfg(windows)]
+pub fn create_zip(paths:&[PathBuf])->io::Result<PathBuf>{
+ use std::ffi::OsString;
+ let first=paths.first().ok_or_else(||err("Select files or folders first"))?;
+ let parent=first.parent().filter(|p|p.is_absolute()&&p.is_dir()).ok_or_else(||err("Archive destination is unavailable"))?;
+ let mut args=Vec::new();let mut base=OsString::from("Archive");
+ for path in paths{
+  if path.parent()!=Some(parent){return Err(err("ZIP selection must be in one directory"));}
+  let name=path.file_name().ok_or_else(||err("Cannot compress a root directory"))?;
+  let dir=zip_check_tree(path)?;
+  if paths.len()==1{base=if dir{name.to_os_string()}else{path.file_stem().unwrap_or(name).to_os_string()};}
+  // Prefix each operand, including names beginning with '-' or '@'. No shell
+  // expansion or response-file interpretation; tar stores relative names.
+  let mut arg=OsString::from("./");arg.push(name);args.push(arg);
+ }
+ let stamp=SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+ let stage=parent.join(format!(".aurora-zip-{}-{stamp}",std::process::id()));
+ fs::create_dir(&stage)?;let stage=ZipStage(stage);let temp=stage.0.join("payload.zip");
+ let status=tar_command()?.current_dir(parent).arg("--format=zip").arg("-cf").arg(&temp).arg("--").args(&args)
+  .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+ if !status.success(){return Err(err(format!("ZIP compression failed ({status}). Check free space and file access.")));}
+ for n in 0..10000{
+  let mut name=base.clone();if n!=0{name.push(format!(" ({n})"));}name.push(".zip");
+  let dest=parent.join(name);
+  // Check existing directories as well as files, then use a no-replace move
+  // to close the race if another process creates the name meanwhile.
+  match fs::symlink_metadata(&dest){Ok(_)=>continue,Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e)}
+  match zip_publish(&temp,&dest){Ok(())=>return Ok(dest),Err(e) if matches!(e.raw_os_error(),Some(80|183))=>continue,Err(e)=>return Err(e)}
+ }
+ Err(err("No free ZIP archive name"))
+}
+
+#[cfg(all(test,windows))]
+mod zip_creation_tests{
+ use super::*;
+ struct TestDir(PathBuf);impl Drop for TestDir{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+ #[test]fn zip_file_folder_and_unique_output(){
+  let stamp=SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let root=std::env::temp_dir().join(format!("AuroraZipTest-{}-{stamp}",std::process::id()));fs::create_dir(&root).unwrap();let root=TestDir(root);
+  let file=root.0.join("-sample.txt");fs::write(&file,b"hello ZIP").unwrap();fs::write(root.0.join("-sample.zip"),b"existing").unwrap();
+  let zip=create_zip(std::slice::from_ref(&file)).unwrap();assert_eq!(zip.file_name().unwrap(),"-sample (1).zip");
+  assert_eq!(fs::read(root.0.join("-sample.zip")).unwrap(),b"existing");assert_eq!(fs::read(&file).unwrap(),b"hello ZIP");
+  let data=materialize(&zip.join("-sample.txt")).unwrap();assert_eq!(fs::read(data).unwrap(),b"hello ZIP");
+  let folder=root.0.join("Folder");fs::create_dir_all(folder.join("nested/empty")).unwrap();fs::write(folder.join("nested/item.txt"),b"nested").unwrap();
+  let zip=create_zip(std::slice::from_ref(&folder)).unwrap();assert_eq!(zip.file_name().unwrap(),"Folder.zip");
+  let data=materialize(&zip.join("Folder/nested/item.txt")).unwrap();assert_eq!(fs::read(data).unwrap(),b"nested");
+  assert!(list(&zip.join("Folder/nested/empty")).unwrap().is_empty());
+  let zip=create_zip(&[file,folder]).unwrap();assert_eq!(zip.file_name().unwrap(),"Archive.zip");assert_eq!(list(&zip).unwrap().len(),2);
+  assert!(!root.0.read_dir().unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".aurora-zip-")));
+ }
+}
