@@ -1,4 +1,31 @@
-# Aurora Explorer 0.8.0
+# Aurora Explorer 0.8.1
+
+## What's new in 0.8.1
+
+- Passing a directory to AuroraExplorer opens a new tab in an existing window. If no instance is running, it opens the directory in a new window.
+- Use `--new-window PATH` to explicitly open a separate window. Startup without arguments is unchanged.
+- Native Windows IPC uses the existing UI timer and adds no new dependencies or background services.
+
+### Open directories from PowerShell
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\AuroraExplorer\aurora-explorer.exe" (Get-Location).Path
+```
+
+For a short `ae` command, add this function to your PowerShell profile (`$PROFILE`):
+
+```powershell
+function ae {
+    param([string]$Path = ".")
+    $Target = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
+    & "$env:LOCALAPPDATA\Programs\AuroraExplorer\aurora-explorer.exe" $Target
+}
+```
+
+Examples: `ae .`, `ae ..`, `ae D:\VIDEOS`.
+
+The handoff uses the first matching main window if several exist. A busy, older, or higher-integrity instance may reject the handoff; no duplicate fallback window is opened. The existing 64-tab limit remains.
+
 
 ## What's new in 0.8.0
 

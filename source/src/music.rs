@@ -170,7 +170,7 @@ mod radio_metadata {
   let tail=url.strip_prefix("https://")?;let (host,path)=tail.split_once('/')?;
   if !host.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'-'){return None;}
   let deadline=Instant::now()+Duration::from_secs(10);
-  let session=Handle::new(WinHttpOpen(wide("Aurora Radio/0.8.0").as_ptr(),4,std::ptr::null(),std::ptr::null(),0))?;
+  let session=Handle::new(WinHttpOpen(wide("Aurora Radio/0.8.1").as_ptr(),4,std::ptr::null(),std::ptr::null(),0))?;
   if WinHttpSetTimeouts(session.0,3000,3000,3000,3000)==0{return None;}
   let conn=Handle::new(WinHttpConnect(session.0,wide(host).as_ptr(),443,0))?;
   let req=Handle::new(WinHttpOpenRequest(conn.0,wide("GET").as_ptr(),wide(&format!("/{path}")).as_ptr(),std::ptr::null(),std::ptr::null(),std::ptr::null(),0x00800000))?;
