@@ -197,11 +197,13 @@ fn zip_source_kind(path:&Path)->io::Result<bool>{
  Ok(meta.is_dir())
 }
 #[cfg(windows)]
-fn zip_check_tree(path:&Path)->io::Result<bool>{
+fn zip_check_tree(path:&Path,canceled:&dyn Fn()->bool)->io::Result<bool>{
+ if canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ZIP canceled"));}
  let dir=zip_source_kind(path)?;
  if dir{
   let mut todo=vec![fs::read_dir(path)?];
   while let Some(iter)=todo.last_mut(){
+   if canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ZIP canceled"));}
    match iter.next(){
     Some(item)=>{let item=item?;let p=item.path();if zip_source_kind(&p)?{todo.push(fs::read_dir(p)?);}},
     None=>{todo.pop();}
@@ -223,7 +225,9 @@ struct ZipStage(PathBuf);
 #[cfg(windows)]
 impl Drop for ZipStage{fn drop(&mut self){let _=fs::remove_file(self.0.join("payload.zip"));let _=fs::remove_dir(&self.0);}}
 #[cfg(windows)]
-pub fn create_zip(paths:&[PathBuf])->io::Result<PathBuf>{
+pub fn create_zip(paths:&[PathBuf])->io::Result<PathBuf>{create_zip_controlled(paths,&||false)}
+#[cfg(windows)]
+pub fn create_zip_controlled(paths:&[PathBuf],canceled:&dyn Fn()->bool)->io::Result<PathBuf>{
  use std::ffi::OsString;
  let first=paths.first().ok_or_else(||err("Select files or folders first"))?;
  let parent=first.parent().filter(|p|p.is_absolute()&&p.is_dir()).ok_or_else(||err("Archive destination is unavailable"))?;
@@ -231,7 +235,7 @@ pub fn create_zip(paths:&[PathBuf])->io::Result<PathBuf>{
  for path in paths{
   if path.parent()!=Some(parent){return Err(err("ZIP selection must be in one directory"));}
   let name=path.file_name().ok_or_else(||err("Cannot compress a root directory"))?;
-  let dir=zip_check_tree(path)?;
+  let dir=zip_check_tree(path,canceled)?;
   if paths.len()==1{base=if dir{name.to_os_string()}else{path.file_stem().unwrap_or(name).to_os_string()};}
   // Prefix each operand, including names beginning with '-' or '@'. No shell
   // expansion or response-file interpretation; tar stores relative names.
@@ -240,10 +244,16 @@ pub fn create_zip(paths:&[PathBuf])->io::Result<PathBuf>{
  let stamp=SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
  let stage=parent.join(format!(".aurora-zip-{}-{stamp}",std::process::id()));
  fs::create_dir(&stage)?;let stage=ZipStage(stage);let temp=stage.0.join("payload.zip");
- let status=tar_command()?.current_dir(parent).arg("--format=zip").arg("-cf").arg(&temp).arg("--").args(&args)
-  .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+ if canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ZIP canceled"));}
+ let mut child=tar_command()?.current_dir(parent).arg("--format=zip").arg("-cf").arg(&temp).arg("--").args(&args)
+  .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+ let status=loop{
+  if canceled(){let _=child.kill();let _=child.wait();return Err(io::Error::new(io::ErrorKind::Interrupted,"ZIP canceled"));}
+  match child.try_wait(){Ok(Some(status))=>break status,Ok(None)=>std::thread::sleep(Duration::from_millis(50)),Err(e)=>{let _=child.kill();let _=child.wait();return Err(e);}}
+ };
  if !status.success(){return Err(err(format!("ZIP compression failed ({status}). Check free space and file access.")));}
  for n in 0..10000{
+  if canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ZIP canceled"));}
   let mut name=base.clone();if n!=0{name.push(format!(" ({n})"));}name.push(".zip");
   let dest=parent.join(name);
   // Check existing directories as well as files, then use a no-replace move

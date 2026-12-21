@@ -111,8 +111,8 @@ impl Picker {
     }
 }
 struct Dialog {
-    kind:Kind, lines:Vec<String>, font:H, width:i32, height:i32,
-    dpi:i32, row:i32, visible:usize, scroll:usize, focus:usize,
+    kind:Kind, lines:Vec<String>, report:Option<MediaReport>, copy_notice:Option<&'static str>, font:H, width:i32, height:i32,
+    dpi:i32, row:i32, visible:usize, scroll:usize, focus:usize, scroll_drag:Option<i32>,
     pressed:Option<usize>, result:Option<usize>, apply_all:bool, menu:Vec<MenuEntry>, selected:Option<usize>, menu_pressed:Option<usize>, picker:Option<Rc<RefCell<Picker>>>,
 }
 impl Dialog {
@@ -133,6 +133,7 @@ impl Dialog {
         else if self.kind.is_conflict()&&i==self.kind.button_count(){self.apply_all=!self.apply_all;}
     }
     fn scroll_by(&mut self,delta:i32){if self.kind.is_list(){self.selected=None;}self.scroll=(self.scroll as i64+delta as i64).clamp(0,(if self.kind.is_list(){self.menu.len()}else{self.lines.len()}).saturating_sub(self.visible) as i64) as usize;}
+    fn scrollbar(&self)->Option<VScroll>{let total=if self.kind.is_list(){self.menu.len()}else{self.lines.len()};VScroll::new(Rect::new(0,self.u(56),self.width-self.u(12),self.visible as i32*self.row),self.dpi,self.visible,total.saturating_sub(self.visible),self.scroll)}
     fn menu_hit(&self,p:Point)->Option<usize>{
         let area=Rect::new(self.u(12),self.u(56),self.width-self.u(24),self.row*self.visible as i32);
         if !area.has(p.x,p.y){return None;}
@@ -180,7 +181,7 @@ impl Dialog {
         fill(dc,Rect::new(0,0,1,r.h()),LINE);fill(dc,Rect::new(r.w()-1,0,1,r.h()),LINE);
         let m=self.u(18);let top=self.u(15);
         let accent=if self.kind.is_list()||self.kind==Kind::Properties{CYAN}else if matches!(self.kind,Kind::Error|Kind::PermanentDelete){ERROR}else{WARN};
-        let title=if let Some(p)=&self.picker{format!("Add music — {} selected",p.borrow().selected.len())}else{self.kind.title().to_string()};
+        let title=if let Some(p)=&self.picker{format!("Add music — {} selected",p.borrow().selected.len())}else if let Some(notice)=self.copy_notice{notice.to_string()}else{self.kind.title().to_string()};
         text(dc,&title,Rect::new(m,top,r.w()-2*m,self.u(25)),accent,0x24);
         fill(dc,Rect::new(m,self.u(46),r.w()-2*m,1),LINE);
         if self.kind.is_list(){
@@ -207,15 +208,7 @@ impl Dialog {
                 }else{text(dc,line,rect,TEXT,0x20);}
             }
         }
-        let total=if self.kind.is_list(){self.menu.len()}else{self.lines.len()};
-        if total>self.visible{
-            let h=(self.visible as i32*self.row).max(1);let track=Rect::new(r.w()-m,self.u(56),self.u(3).max(1),h);
-            fill(dc,track,LINE);
-            let bar=(h as i64*self.visible as i64/total as i64).max(3).min(h as i64) as i32;
-            let max=total.saturating_sub(self.visible).max(1);
-            let y=((h-bar) as i64*self.scroll as i64/max as i64) as i32;
-            fill(dc,Rect::new(track.left,track.top+y,track.w(),bar),CYAN);
-        }
+        if let Some(bar)=self.scrollbar(){bar.draw(dc);}
         for(i,b)in self.buttons().into_iter().enumerate(){
             if b.w()==0{continue;}
             if self.kind.is_conflict()&&i==self.kind.button_count(){
@@ -254,19 +247,25 @@ unsafe extern "system" fn dialog_proc(hwnd:H,msg:u32,w:W,l:L)->L{
             0x215|0x1f|0x8 if d.kind.is_transient()=>d.result=Some(usize::MAX), // capture lost, cancel mode, focus lost
             0x10|2=>d.result=Some(usize::MAX), // Close, including Alt+F4, never confirms.
             0x100=>match w {
+                0x43|0x57|0x50 if d.kind==Kind::Properties&&key(0x11)=>{
+                    let content=d.report.as_ref().and_then(|r|match w{0x43=>Some(r.text.as_str()),0x57 if key(0x10)=>r.workflow.as_deref(),0x50 if key(0x10)=>r.prompt.as_deref(),_=>None});
+                    d.copy_notice=Some(match content{Some(s) if copy_text(hwnd,s)=>"Copied to clipboard",Some(_)=>"Clipboard unavailable",None=>"Metadata not available"});
+                },
                 27=>d.result=Some(usize::MAX),
                 13|32=>{if l & (1isize<<30)==0{if d.kind.is_list(){d.menu_choose();}else{d.choose(d.focus);}}},
                 9|37|39=>{if d.kind==Kind::Picker{d.selected=None;}let count=d.kind.control_count();let backwards=w==37||(w==9&&key(0x10));d.focus=(d.focus+if backwards{count-1}else{1})%count;},
                 38=>if d.kind.is_list(){d.menu_step(false)}else{d.scroll_by(-1)},40=>if d.kind.is_list(){d.menu_step(true)}else{d.scroll_by(1)},33=>d.scroll_by(-(d.visible as i32)),34=>d.scroll_by(d.visible as i32),
                 _=>return false,
             },
+            0x200 if d.scroll_drag.is_some()=>{if w&1!=0{if let (Some(bar),Some(offset))=(d.scrollbar(),d.scroll_drag){d.scroll=bar.position(point(l).y,offset);d.selected=None;}}},
             0x200 if d.kind.is_list()=>{if !d.update_hover(point(l)){return true;}},
             // Capture routes outside mouse clicks to the menu in client coordinates.
             // Only transient menus dismiss on an outside click; confirmations remain modal.
+            0x202 if d.scroll_drag.is_some()=>{if let (Some(bar),Some(offset))=(d.scrollbar(),d.scroll_drag.take()){d.scroll=bar.position(point(l).y,offset);}if !d.kind.is_transient()&&GetCapture()==hwnd{ReleaseCapture();}},
             0x201|0x202|0x204|0x205|0x207|0x208|0x20b|0x20c if d.outside_menu(point(l))=>d.result=Some(usize::MAX),
-            0x201=>{d.pressed=d.hit(point(l));if let Some(i)=d.pressed{d.focus=i;}if d.kind.is_list(){d.menu_pressed=d.menu_hit(point(l));d.selected=d.menu_pressed;}},
+            0x201=>{if let Some((bar,offset))=d.scrollbar().and_then(|b|b.grab(point(l)).map(|o|(b,o))){d.scroll_drag=Some(offset);d.pressed=None;d.menu_pressed=None;d.selected=None;if !bar.thumb.has(point(l).x,point(l).y){d.scroll=bar.position(point(l).y,offset);}if !d.kind.is_transient(){SetCapture(hwnd);}InvalidateRect(hwnd,null(),0);return true;}d.pressed=d.hit(point(l));if let Some(i)=d.pressed{d.focus=i;}if d.kind.is_list(){d.menu_pressed=d.menu_hit(point(l));d.selected=d.menu_pressed;}},
             0x202=>{let pressed=d.pressed.take();if pressed.is_some()&&pressed==d.hit(point(l)){d.choose(pressed.unwrap());}let item=d.menu_pressed.take();if d.kind.is_list()&&item.is_some()&&item==d.menu_hit(point(l)){d.selected=item;d.menu_choose();}},
-            0x215|0x1f|0x8=>{d.pressed=None;d.menu_pressed=None;},
+            0x215|0x1f|0x8=>{d.scroll_drag=None;d.pressed=None;d.menu_pressed=None;},
             0x20a=>{let delta=((w>>16) as u16 as i16) as i32;d.scroll_by(if delta>0{-3}else if delta<0{3}else{0});},
             _=>return false,
         }
@@ -341,6 +340,186 @@ fn properties_text(paths:&[PathBuf],stop:&AtomicBool)->String{
     s.push_str(&format!("\nCreated: {}\nModified: {}\nAccessed: {}\n\nAttributes: {}",unsafe{date(m.created().ok())},unsafe{date(m.modified().ok())},unsafe{date(m.accessed().ok())},attributes(mask)));
     s
 }
+// Read-only media metadata. No decoding or network access is requested.
+const MEDIA_TEXT_LIMIT: usize = 8 * 1024 * 1024;
+#[derive(Default)]
+struct MediaReport { text: String, workflow: Option<String>, prompt: Option<String> }
+fn metadata_value(s: &str) -> String {
+    clean_property(&s.chars().take(512).collect::<String>())
+}
+fn metadata_line(out: &mut String, name: &str, value: &str) {
+    if !value.is_empty() && !matches!(value, "N/A" | "unknown" | "und" | "0/0") {
+        out.push_str(&format!("\n{name}: {}", metadata_value(value)));
+    }
+}
+fn locate_media_tool(env: &str, name: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file()) { return Some(p); }
+    std::env::var_os("PATH").into_iter().flat_map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
+        .filter(|p| p.is_absolute()).map(|p| p.join(name)).find(|p| p.is_file())
+}
+fn media_probe(path: &Path, stop: &AtomicBool) -> Result<String, &'static str> {
+    use std::{io::Read, os::windows::process::CommandExt, process::{Command, Stdio}, time::{Duration, Instant}};
+    let exe = locate_media_tool("AURORA_FFPROBE", "ffprobe.exe").or_else(|| {
+        locate_media_tool("AURORA_FFMPEG", "ffmpeg.exe").and_then(|p| p.parent().map(|d| d.join("ffprobe.exe"))).filter(|p| p.is_file())
+    }).ok_or("FFprobe not found (PATH or AURORA_FFPROBE)")?;
+    if stop.load(Ordering::Relaxed) { return Err("Cancelled"); }
+    let mut child = Command::new(exe).creation_flags(0x08000000).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-probesize", "5000000", "-analyzeduration", "3000000", "-show_entries",
+            "stream=index,codec_name,codec_type,width,height,avg_frame_rate,r_frame_rate,pix_fmt,color_range,color_space,color_transfer,color_primaries,bit_rate,sample_rate,channels,channel_layout,duration:format=format_name,duration,bit_rate:format_tags=creation_time,title,encoder:stream_tags=rotate,language",
+            "-of", "flat", "-i"]).arg(path).spawn().map_err(|_| "Cannot start FFprobe")?;
+    let Some(stdout) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Err("No FFprobe output"); };
+    // Drain stdout concurrently to avoid a full-pipe deadlock; bound the output.
+    let reader = match std::thread::Builder::new().name("aurora-probe-output".into()).spawn(move || {
+        let mut data = Vec::new(); stdout.take(262_145).read_to_end(&mut data).map(|_| data)
+    }) { Ok(r) => r, Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err("Cannot start output reader"); } };
+    let start = Instant::now();
+    let ok = loop {
+        if stop.load(Ordering::Relaxed) || start.elapsed() >= Duration::from_secs(6) { let _ = child.kill(); let _ = child.wait(); break false; }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => { let _ = child.kill(); let _ = child.wait(); break false; }
+        }
+    };
+    let data = reader.join().map_err(|_| "FFprobe output reader stopped")?.map_err(|_| "Cannot read FFprobe output")?;
+    if !ok { return Err("FFprobe failed, timed out or cancelled"); }
+    if data.len() > 262_144 { return Err("FFprobe output exceeded limit"); }
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+fn flat_value(s: &str) -> String {
+    let s = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(s);
+    let mut out = String::new(); let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' { match chars.next() { Some('n' | 'r' | 't') => out.push(' '), Some(c) => out.push(c), None => out.push('\\') } }
+        else { out.push(c); }
+    }
+    out
+}
+fn media_fps(v: &str) -> Option<String> {
+    let (a,b) = v.split_once('/')?;
+    let (a,b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
+    let fps = a / b;
+    (fps.is_finite() && fps > 0.0).then(|| format!("{fps:.3} ({v})"))
+}
+fn format_probe(data: &str) -> String {
+    use std::collections::BTreeMap;
+    let mut fmt = BTreeMap::<String,String>::new();
+    let mut streams = BTreeMap::<usize,BTreeMap<String,String>>::new();
+    for line in data.lines() {
+        let Some((k,v)) = line.split_once('=') else { continue; };
+        if let Some(k) = k.strip_prefix("format.") { fmt.insert(k.into(), flat_value(v)); }
+        else if let Some((n,k)) = k.strip_prefix("streams.stream.").and_then(|s| s.split_once('.')) {
+            if let Ok(n) = n.parse::<usize>() { if n < 64 { streams.entry(n).or_default().insert(k.into(), flat_value(v)); } }
+        }
+    }
+    let mut out = String::from("\n\n--- Media ---");
+    let get = |key: &str| fmt.get(key).map(String::as_str).unwrap_or("");
+    metadata_line(&mut out,"Container",get("format_name"));
+    if let Ok(d) = get("duration").parse::<f64>() { if d.is_finite() && d >= 0.0 { metadata_line(&mut out,"Duration",&format!("{d:.3} s")); } }
+    if let Ok(b) = get("bit_rate").parse::<u64>() { metadata_line(&mut out,"Total bitrate",&format!("{:.1} kb/s",b as f64/1000.0)); }
+    for (k,label) in [("tags.creation_time","Media created"),("tags.title","Title"),("tags.encoder","Encoder")] { metadata_line(&mut out,label,get(k)); }
+    for (n,stream) in streams {
+        let get = |key: &str| stream.get(key).map(String::as_str).unwrap_or("");
+        let kind = get("codec_type");
+        out.push_str(&format!("\n\n--- Stream {n}: {} ---",metadata_value(kind)));
+        metadata_line(&mut out,"Codec",get("codec_name"));
+        if kind == "video" {
+            if !get("width").is_empty() && !get("height").is_empty() { metadata_line(&mut out,"Resolution",&format!("{} x {} px",get("width"),get("height"))); }
+            if let Some(fps) = media_fps(get("avg_frame_rate")) { metadata_line(&mut out,"Average FPS",&fps); }
+            if let Some(fps) = media_fps(get("r_frame_rate")) { metadata_line(&mut out,"Nominal FPS",&fps); }
+            for (k,label) in [("pix_fmt","Pixel format"),("color_range","Color range"),("color_space","Color matrix"),("color_transfer","Transfer"),("color_primaries","Primaries"),("tags.rotate","Rotation")] { metadata_line(&mut out,label,get(k)); }
+        } else if kind == "audio" {
+            if !get("sample_rate").is_empty() { metadata_line(&mut out,"Sample rate",&format!("{} Hz",get("sample_rate"))); }
+            metadata_line(&mut out,"Channels",get("channels")); metadata_line(&mut out,"Channel layout",get("channel_layout"));
+        }
+        if let Ok(b) = get("bit_rate").parse::<u64>() { metadata_line(&mut out,"Stream bitrate",&format!("{:.1} kb/s",b as f64/1000.0)); }
+        metadata_line(&mut out,"Language",get("tags.language"));
+    }
+    out
+}
+// TIFF IFD parser: only selected scalar/rational/ASCII fields, no recursive IFD chain.
+struct Exif<'a> { data: &'a [u8], little: bool }
+impl<'a> Exif<'a> {
+    fn u16(&self,p:usize)->Option<u16>{let a: [u8;2]=self.data.get(p..p.checked_add(2)?)?.try_into().ok()?;Some(if self.little{u16::from_le_bytes(a)}else{u16::from_be_bytes(a)})}
+    fn u32(&self,p:usize)->Option<u32>{let a: [u8;4]=self.data.get(p..p.checked_add(4)?)?.try_into().ok()?;Some(if self.little{u32::from_le_bytes(a)}else{u32::from_be_bytes(a)})}
+    fn value(&self,p:usize,typ:u16,count:usize)->Option<usize>{let size=match typ{2=>1,3=>2,4=>4,5=>8,_=>return None};let n=count.checked_mul(size)?;if n==0||n>4096{return None;}let v=if n<=4{p.checked_add(8)?}else{self.u32(p.checked_add(8)?)? as usize};self.data.get(v..v.checked_add(n)?)?;Some(v)}
+    fn field(&self,p:usize,typ:u16,count:usize)->Option<String>{let v=self.value(p,typ,count)?;match typ{2=>Some(String::from_utf8_lossy(self.data.get(v..v.checked_add(count)?)?).trim_matches('\0').trim().to_string()),3=>Some(self.u16(v)?.to_string()),4=>Some(self.u32(v)?.to_string()),5=>{let a=self.u32(v)?;let b=self.u32(v.checked_add(4)?)?;if b==0{None}else{Some(format!("{:.4} ({a}/{b})",a as f64/b as f64))}},_=>None}}
+    fn ifd(&self,offset:usize,sub:bool,out:&mut String)->Option<usize>{
+        let mut next=None;let count=(self.u16(offset)? as usize).min(256);
+        for i in 0..count{let p=offset.checked_add(2+i*12)?;let Some(tag)=self.u16(p)else{break;};let Some(typ)=self.u16(p+2)else{break;};let Some(n)=self.u32(p+4)else{break;};
+            if tag==0x8769&&!sub&&typ==4&&n==1{next=self.u32(p+8).map(|v|v as usize);continue;}
+            let label=match (sub,tag){(false,0x010f)=>"Camera make",(false,0x0110)=>"Camera model",(false,0x0112)=>"EXIF orientation",(false,0x0131)=>"Software",(false,0x0132)=>"EXIF modified",(true,0x9003)=>"Date taken",(true,0x829a)=>"Exposure (s)",(true,0x829d)=>"F-number",(true,0x8827)=>"ISO",(true,0x920a)=>"Focal length (mm)",(true,0xa434)=>"Lens",_=>continue};
+            if let Some(v)=self.field(p,typ,n as usize){metadata_line(out,label,&v);}
+        }next
+    }
+}
+fn exif_text(data:&[u8])->String{
+    let data=data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    let little=match data.get(..2){Some(b"II")=>true,Some(b"MM")=>false,_=>return String::new()};
+    let e=Exif{data,little};if e.u16(2)!=Some(42){return String::new();}let Some(offset)=e.u32(4)else{return String::new();};
+    let mut out=String::new();if let Some(next)=e.ifd(offset as usize,false,&mut out){let _=e.ifd(next,true,&mut out);}
+    if !out.is_empty(){out.insert_str(0,"\n\n--- EXIF ---");}out
+}
+fn jpeg_exif(path:&Path,stop:&AtomicBool)->String{
+    use std::io::{Read,Seek,SeekFrom};
+    let Ok(mut f)=std::fs::File::open(path)else{return String::new();};let mut marker=[0u8;2];
+    if f.read_exact(&mut marker).is_err()||marker!=[0xff,0xd8]{return String::new();}
+    for _ in 0..256{if stop.load(Ordering::Relaxed)||f.read_exact(&mut marker).is_err()||marker[0]!=0xff{break;}
+        let mut code=marker[1];while code==0xff{let mut b=[0];if f.read_exact(&mut b).is_err(){return String::new();}code=b[0];}
+        if matches!(code,0xda|0xd9|0x00){break;}if matches!(code,0x01|0xd0..=0xd7){continue;}
+        let mut len=[0;2];if f.read_exact(&mut len).is_err(){break;}let n=u16::from_be_bytes(len) as usize;if n<2{break;}
+        if code==0xe1{let mut b=vec![0;n-2];if f.read_exact(&mut b).is_err(){break;}if b.starts_with(b"Exif\0\0"){return exif_text(&b);}}
+        else if f.seek(SeekFrom::Current((n-2) as i64)).is_err(){break;}
+    }String::new()
+}
+fn png_text<'a>(kind:&[u8;4],data:&'a[u8])->Option<(&'a str,&'a str)>{
+    let i=data.iter().position(|&b|b==0)?;let key=std::str::from_utf8(&data[..i]).ok()?;let mut text=&data[i+1..];
+    if kind==b"iTXt"{if !text.starts_with(&[0,0]){return None;}text=&text[2..];for _ in 0..2{let n=text.iter().position(|&b|b==0)?;text=&text[n+1..];}}
+    else if kind!=b"tEXt"{return None;}
+    let value=std::str::from_utf8(text).ok()?;if value.contains('\0'){return None;}Some((key,value))
+}
+fn png_media(path:&Path,stop:&AtomicBool,report:&mut MediaReport){
+    use std::io::{Read,Seek,SeekFrom};
+    let Ok(mut f)=std::fs::File::open(path)else{return;};let Ok(m)=f.metadata()else{return;};let mut sig=[0;8];
+    if f.read_exact(&mut sig).is_err()||sig!=*b"\x89PNG\r\n\x1a\n"{return;}
+    let mut skipped=false;let mut exif_seen=false;let mut remaining=2*MEDIA_TEXT_LIMIT;
+    for _ in 0..16384{if stop.load(Ordering::Relaxed){return;}let mut h=[0;8];if f.read_exact(&mut h).is_err(){break;}
+        let n=u32::from_be_bytes([h[0],h[1],h[2],h[3]]) as usize;let kind=[h[4],h[5],h[6],h[7]];
+        let Ok(pos)=f.stream_position()else{break;};let Some(end)=pos.checked_add(n as u64+4)else{break;};if end>m.len(){break;}
+        if &kind==b"IEND"{break;}
+        if &kind==b"zTXt"{skipped=true;}
+        if matches!(&kind,b"tEXt"|b"iTXt"|b"eXIf"){
+            if n>MEDIA_TEXT_LIMIT||n>remaining{skipped=true;}else{
+                remaining-=n;let mut data=vec![0;n];if f.read_exact(&mut data).is_err(){break;}
+                if &kind==b"eXIf"&&!exif_seen{report.text.push_str(&exif_text(&data));exif_seen=true;}
+                else if let Some((key,value))=png_text(&kind,&data){match key{"workflow" if report.workflow.is_none()=>report.workflow=Some(value.to_owned()),"prompt" if report.prompt.is_none()=>report.prompt=Some(value.to_owned()),_=>{}}}
+                else if &kind==b"iTXt"{skipped=true;}
+            }
+        }
+        if f.seek(SeekFrom::Start(end)).is_err(){break;}
+    }
+    if report.workflow.is_some()||report.prompt.is_some(){report.text.push_str("\n\n--- ComfyUI PNG ---");}
+    if let Some(v)=&report.workflow{metadata_line(&mut report.text,"Workflow",&format!("{} bytes - Ctrl+Shift+W to copy JSON",v.len()));}
+    if let Some(v)=&report.prompt{metadata_line(&mut report.text,"API prompt",&format!("{} bytes - Ctrl+Shift+P to copy JSON",v.len()));}
+    if skipped{report.text.push_str("\nPNG note: compressed, unsupported or oversized metadata skipped.");}
+}
+fn media_report(paths:&[PathBuf],stop:&AtomicBool)->MediaReport{
+    let mut report=MediaReport{text:properties_text(paths,stop),..MediaReport::default()};
+    if paths.len()!=1||stop.load(Ordering::Relaxed){return report;}
+    let path=&paths[0];let Ok(m)=std::fs::symlink_metadata(path)else{return report;};if !m.is_file()||m.file_attributes()&0x400!=0{return report;}
+    let ext=path.extension().map(|s|s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str(){"png"=>png_media(path,stop,&mut report),"jpg"|"jpeg"=>report.text.push_str(&jpeg_exif(path,stop)),_=>{}}
+    if aurora_explorer::is_video(path)||aurora_explorer::is_audio(path){match media_probe(path,stop){Ok(data)=>report.text.push_str(&format_probe(&data)),Err(e)=>metadata_line(&mut report.text,"Media probe",e)}}
+    report
+}
+#[cfg(test)]
+mod media_tests{
+    use super::*;
+    #[test]fn probe_report(){let v=format_probe("streams.stream.0.codec_type=\"video\"\nstreams.stream.0.codec_name=\"h264\"\nstreams.stream.0.width=1920\nstreams.stream.0.height=1080\nstreams.stream.0.avg_frame_rate=\"30000/1001\"\nformat.duration=\"12.5\"\nformat.bit_rate=\"1000000\"\n");assert!(v.contains("29.970")&&v.contains("1920 x 1080")&&v.contains("1000.0 kb/s"));assert!(media_fps("0/0").is_none());}
+    #[test]fn png_metadata_text(){assert_eq!(png_text(b"tEXt",b"workflow\0{\"x\":1}"),Some(("workflow","{\"x\":1}")));assert_eq!(png_text(b"iTXt",b"prompt\0\0\0\0\0{}"),Some(("prompt","{}")));assert!(png_text(b"iTXt",b"prompt\0\x01\0\0\0{}" ).is_none());}
+    #[test]fn exif_orientation(){let b=b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";assert!(exif_text(b).contains("EXIF orientation: 6"));for i in 0..b.len(){let _=exif_text(&b[..i]);}}
+}
+
 fn properties_lines(message:&str,columns:usize,value_columns:usize)->Vec<String>{
     let mut lines=Vec::new();for line in message.split('\n'){
         if let Some((label,value))=line.split_once(": "){
@@ -360,7 +539,7 @@ unsafe fn show_impl(owner:H,kind:Kind,message:&str,menu:Vec<MenuEntry>,anchor:Op
     // Registration is process-wide. Re-registering an existing class is harmless.
     RegisterClassW(&wc);
     let dpi=if owner!=0{GetDpiForWindow(owner).max(96) as i32}else{96};let u=|n:i32|(n*dpi+48)/96;
-    let work=work_area(owner);let width=u(if kind==Kind::Menu{420}else{540}).min(work.w()-u(24));
+    let work=work_area(owner);let width=u(if kind==Kind::Menu{420}else if kind==Kind::Properties{680}else{540}).min(work.w()-u(24));
     if width<u(300)||work.h()<u(180){return None;}
     let font=choose_font(dpi);let (cell,row)=cell_size(owner,font);let row=row.max(u(if kind.is_list(){26}else{19}));
     // Reserve padding for wide glyphs and a scroll indicator.
@@ -373,7 +552,7 @@ unsafe fn show_impl(owner:H,kind:Kind,message:&str,menu:Vec<MenuEntry>,anchor:Op
     let mut bounds=work;if owner!=0{let mut r=Rect::default();if GetWindowRect(owner,&mut r)!=0{bounds=r;}}
     let x=anchor.map_or(bounds.left+(bounds.w()-width)/2,|p|p.x).clamp(work.left,work.right-width);
     let y=anchor.map_or(bounds.top+(bounds.h()-height)/2,|p|p.y).clamp(work.top,work.bottom-height);
-    DIALOG.with(|s|*s.borrow_mut()=Some(Dialog{kind,lines,font,width,height,dpi,row,visible,scroll:0,focus:kind.default_button(),pressed:None,result:None,apply_all:false,menu,selected:None,menu_pressed:None,picker}));
+    DIALOG.with(|s|*s.borrow_mut()=Some(Dialog{kind,lines,report:None,copy_notice:None,font,width,height,dpi,row,visible,scroll:0,scroll_drag:None,focus:kind.default_button(),pressed:None,result:None,apply_all:false,menu,selected:None,menu_pressed:None,picker}));
     // Owned tool popup: no system caption, taskbar button, or extra process.
     let hwnd=CreateWindowExW(0x80,class.as_ptr(),wide(kind.title()).as_ptr(),0x80000000,x,y,width,height,owner,0,inst,null_mut());
     if hwnd==0{DIALOG.with(|s|{s.borrow_mut().take();});if font!=0{DeleteObject(font);}return None;}
@@ -393,7 +572,7 @@ unsafe fn show_impl(owner:H,kind:Kind,message:&str,menu:Vec<MenuEntry>,anchor:Op
         let (tx,rx)=mpsc::channel();let stop_worker=Arc::clone(&stop);
         let timer=SetTimer(hwnd,1,100,0);
         if timer!=0{
-            let worker=std::thread::Builder::new().name("aurora-properties".into()).spawn(move||{let _=tx.send(properties_text(&paths,&stop_worker));});
+            let worker=std::thread::Builder::new().name("aurora-properties".into()).spawn(move||{let _=tx.send(media_report(&paths,&stop_worker));});
             if worker.is_err(){/* Disconnected receiver reports the error. */}
             (Some(rx),timer)
         }else{DIALOG.with(|s|{if let Some(d)=s.borrow_mut().as_mut(){d.lines=vec!["Cannot start properties timer.".into()];}});InvalidateRect(hwnd,null(),0);(None,0)}
@@ -406,12 +585,12 @@ unsafe fn show_impl(owner:H,kind:Kind,message:&str,menu:Vec<MenuEntry>,anchor:Op
         if status==0{quit=Some(m.wparam as i32);break Some(usize::MAX);}if status<0{break Some(usize::MAX);}
         if timer!=0&&m.hwnd==hwnd&&m.message==0x113&&m.wparam==timer{
             if let Some(rx)=&rx{
-                let result=match rx.try_recv(){Ok(s)=>Some(s),Err(mpsc::TryRecvError::Disconnected)=>Some("Cannot read properties: worker stopped.".into()),Err(mpsc::TryRecvError::Empty)=>None};
+                let result=match rx.try_recv(){Ok(s)=>Some(s),Err(mpsc::TryRecvError::Disconnected)=>Some(MediaReport{text:"Cannot read properties: worker stopped.".into(),..MediaReport::default()}),Err(mpsc::TryRecvError::Empty)=>None};
                 if let Some(s)=result{
                     KillTimer(hwnd,timer);timer=0;
                     let columns=((width-u(50))/cell.max(1)).max(1) as usize;
                     let values=((width-u(50)-u(142))/cell.max(1)).max(1) as usize;
-                    DIALOG.with(|state|{if let Some(d)=state.borrow_mut().as_mut(){d.lines=properties_lines(&s,columns,values);d.scroll=0;}});
+                    DIALOG.with(|state|{if let Some(d)=state.borrow_mut().as_mut(){d.lines=properties_lines(&format!("Ctrl+C: Copy properties\n{}",s.text),columns,values);d.report=Some(s);d.scroll=0;}});
                     InvalidateRect(hwnd,null(),0);
                 }
             }continue;
@@ -435,7 +614,7 @@ unsafe fn show_impl(owner:H,kind:Kind,message:&str,menu:Vec<MenuEntry>,anchor:Op
     stop.store(true,Ordering::Relaxed);if timer!=0{KillTimer(hwnd,timer);}
     let restore_focus=GetForegroundWindow()==hwnd;
     // Release only our own capture, never a capture acquired by another window.
-    if kind.is_transient()&&GetCapture()==hwnd{ReleaseCapture();}
+    if GetCapture()==hwnd{ReleaseCapture();}
     if enabled&&IsWindow(owner)!=0{EnableWindow(owner,1);}
     if restore_focus&&owner!=0&&IsWindow(owner)!=0{SetActiveWindow(owner);SetFocus(if before!=0&&IsWindow(before)!=0{before}else{owner});}
     if IsWindow(hwnd)!=0{DestroyWindow(hwnd);}
@@ -600,7 +779,7 @@ impl Drop for CopyProgress {
         for kind in [File,Folder,SameCopy,SameMove,TypeMismatch]{assert_eq!(conflict_choice(kind,None).choice,Cancel);assert_eq!(conflict_choice(kind,Some(usize::MAX)).choice,Cancel);assert_eq!(conflict_choice(kind,Some(kind.dialog().default_button())).choice,Cancel);}
     }
     #[test]fn menu_hover_and_outside_click_scope(){
-        let mut d=Dialog{kind:Kind::Menu,lines:vec![],font:0,width:420,height:200,dpi:96,row:26,visible:2,scroll:0,focus:0,pressed:None,result:None,apply_all:false,menu:vec![MenuEntry{id:1,label:"Open".into(),enabled:true,checked:false},MenuEntry{id:2,label:"Copy".into(),enabled:true,checked:false}],selected:None,menu_pressed:None,picker:None};
+        let mut d=Dialog{kind:Kind::Menu,lines:vec![],report:None,copy_notice:None,font:0,width:420,height:200,dpi:96,row:26,visible:2,scroll:0,scroll_drag:None,focus:0,pressed:None,result:None,apply_all:false,menu:vec![MenuEntry{id:1,label:"Open".into(),enabled:true,checked:false},MenuEntry{id:2,label:"Copy".into(),enabled:true,checked:false}],selected:None,menu_pressed:None,picker:None};
         assert!(d.update_hover(Point{x:50,y:60}));assert_eq!(d.selected,Some(0));
         assert!(!d.update_hover(Point{x:51,y:61}));
         assert!(d.update_hover(Point{x:50,y:86}));assert_eq!(d.selected,Some(1));

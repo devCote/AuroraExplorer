@@ -6,6 +6,26 @@ pub type L=isize;
 #[repr(C)] #[derive(Clone,Copy,Default)] pub struct Rect{pub left:i32,pub top:i32,pub right:i32,pub bottom:i32}
 impl Rect {pub fn new(x:i32,y:i32,w:i32,h:i32)->Self{Self{left:x,top:y,right:x+w.max(0),bottom:y+h.max(0)}}pub fn w(self)->i32{self.right-self.left}pub fn h(self)->i32{self.bottom-self.top}pub fn has(self,x:i32,y:i32)->bool{x>=self.left&&x<self.right&&y>=self.top&&y<self.bottom}}
 #[repr(C)] #[derive(Clone,Copy,Default)] pub struct Point{pub x:i32,pub y:i32}
+// Shared geometry for owner-drawn vertical scrollbars. The hit area is wider than the thumb.
+#[derive(Clone,Copy)]
+pub struct VScroll{pub track:Rect,pub thumb:Rect,pub max:usize,pos:usize}
+impl VScroll{
+ pub fn new(area:Rect,scale:i32,visible:usize,max:usize,pos:usize)->Option<Self>{
+  if max==0||visible==0||area.h()<2||area.w()<2{return None;}
+  let u=|n:i32|(n*scale+48)/96;let width=u(12).max(6).min(area.w());
+  let track=Rect::new(area.right-width,area.top,width,area.h());
+  let h=((track.h() as u128*visible as u128)/(visible as u128+max as u128)) as i32;
+  let h=h.max(u(16)).min(track.h()-1).max(1);let span=track.h()-h;
+  let y=track.top+((span as u128*pos.min(max) as u128)/max as u128) as i32;
+  Some(Self{track,thumb:Rect::new(track.left,y,width,h),max,pos:pos.min(max)})
+ }
+ pub fn grab(self,p:Point)->Option<i32>{if !self.track.has(p.x,p.y){return None;}Some(if self.thumb.has(p.x,p.y){p.y-self.thumb.top}else{self.thumb.h()/2})}
+ pub fn position(self,y:i32,offset:i32)->usize{if i64::from(y)-i64::from(offset)==i64::from(self.thumb.top){return self.pos;}let span=(self.track.h()-self.thumb.h()).max(1);let px=(i64::from(y)-i64::from(self.track.top)-i64::from(offset)).clamp(0,i64::from(span));((px as u128*self.max as u128+span as u128/2)/span as u128) as usize}
+ pub unsafe fn draw(self,dc:H){fill(dc,self.track,0x242424);let inset=(self.track.w()/4).max(1);fill(dc,Rect::new(self.thumb.left+inset,self.thumb.top,(self.thumb.w()-2*inset).max(1),self.thumb.h()),0x67e8f9);}
+}
+#[cfg(test)]mod scroll_geometry_tests{use super::*;
+ #[test]fn bounds_and_grab(){for dpi in [96,144,192]{let b=VScroll::new(Rect::new(0,10,500,400),dpi,20,980,490).unwrap();assert_eq!(b.position(-1000,0),0);assert_eq!(b.position(10000,0),980);let p=Point{x:b.thumb.left,y:b.thumb.top+3};assert_eq!(b.grab(p),Some(3));assert!((b.position(p.y,3) as i64-490).abs()<=3);assert!(b.grab(Point{x:0,y:20}).is_none());}assert!(VScroll::new(Rect::new(0,0,100,100),96,20,0,0).is_none());}
+}
 #[repr(C)] pub struct Msg{pub hwnd:H,pub message:u32,pub wparam:W,pub lparam:L,pub time:u32,pub pt:Point,pub private:u32}
 #[repr(C)] pub struct WndClass{pub style:u32,pub proc:Option<unsafe extern "system" fn(H,u32,W,L)->L>,pub cls_extra:i32,pub wnd_extra:i32,pub instance:H,pub icon:H,pub cursor:H,pub background:H,pub menu:*const u16,pub name:*const u16}
 #[repr(C)] pub struct Paint{pub dc:H,pub erase:i32,pub rect:Rect,pub restore:i32,pub inc_update:i32,pub reserved:[u8;32]}
@@ -90,12 +110,57 @@ fn win_move(source:&Path,target:&Path,replace:bool)->std::io::Result<()>{
     let flags=if replace{1}else{0};
     if unsafe{MoveFileExW(pathw(source).as_ptr(),pathw(target).as_ptr(),flags)}!=0{Ok(())}else{Err(std::io::Error::last_os_error())}
 }
+// A single queued transfer owns its cancellation token and progress. The
+// synchronous Shell-drop path and existing tests retain their original behavior.
+#[derive(Clone,Default)]
+pub struct QueueProgress {pub name:String,pub done:u64,pub total:u64,pub speed:f64,pub item:usize,pub items:usize}
+pub struct TransferControl {
+    pub canceled:std::sync::atomic::AtomicBool,
+    pub paused:std::sync::atomic::AtomicBool,
+    pub progress:std::sync::Mutex<QueueProgress>,
+}
+impl TransferControl {
+    pub fn new()->Self{Self{canceled:Default::default(),paused:Default::default(),progress:Default::default()}}
+    pub fn canceled(&self)->bool{self.canceled.load(std::sync::atomic::Ordering::Relaxed)}
+    pub fn paused(&self)->bool{self.paused.load(std::sync::atomic::Ordering::Relaxed)}
+    pub fn cancel(&self){self.canceled.store(true,std::sync::atomic::Ordering::Relaxed);}
+    pub fn toggle_pause(&self){self.paused.fetch_xor(true,std::sync::atomic::Ordering::Relaxed);}
+    fn wait(&self)->bool{while self.paused()&&!self.canceled(){std::thread::sleep(std::time::Duration::from_millis(40));}!self.canceled()}
+    pub fn snapshot(&self)->QueueProgress{self.progress.lock().unwrap().clone()}
+}
+thread_local!{static QUEUED_TRANSFER:std::cell::RefCell<Option<std::sync::Arc<TransferControl>>>=const{std::cell::RefCell::new(None)};}
+pub fn queue_identity(path:&Path)->Option<(u32,u32,u32)>{file_identity(path)}
+fn transfer_control()->Option<std::sync::Arc<TransferControl>>{QUEUED_TRANSFER.with(|c|c.borrow().clone())}
+const QUEUE_CANCEL:&str="Operation canceled; current item may be incomplete. Earlier items may already have been processed.";
+fn transfer_checkpoint()->Result<(),String>{if transfer_control().is_some_and(|c|!c.wait()){Err(QUEUE_CANCEL.into())}else{Ok(())}}
+struct QueueCopy {control:std::sync::Arc<TransferControl>,last:std::time::Instant,last_bytes:u64}
+unsafe extern "system" fn queued_copy_callback(total:i64,done:i64,_stream_size:i64,_stream_done:i64,_stream:u32,_reason:u32,_source:H,_target:H,data:*mut c_void)->u32{
+    let state=&mut *data.cast::<QueueCopy>();
+    if !state.control.wait(){return 1;}
+    let done=done.max(0) as u64;let total=total.max(0) as u64;
+    let mut p=state.control.progress.lock().unwrap();p.done=done;p.total=total;
+    let elapsed=state.last.elapsed().as_secs_f64();if elapsed>=0.25{p.speed=done.saturating_sub(state.last_bytes) as f64/elapsed;state.last=std::time::Instant::now();state.last_bytes=done;}
+    0
+}
+pub fn queued_transfer(paths:&[PathBuf],dest:&Path,moving:bool,control:std::sync::Arc<TransferControl>,resolver:&mut dyn FnMut(ConflictKind,&str)->ConflictDecision)->Result<bool,String>{
+    QUEUED_TRANSFER.with(|c|*c.borrow_mut()=Some(control));
+    struct Reset;impl Drop for Reset{fn drop(&mut self){let _=QUEUED_TRANSFER.with(|c|c.borrow_mut().take());}}
+    let _reset=Reset;
+    unsafe{shell_transfer_with(0,paths,dest,moving,resolver)}
+}
 unsafe extern "system" fn copy_callback(total:i64,done:i64,_stream_size:i64,_stream_done:i64,_stream:u32,_reason:u32,_source:H,_target:H,data:*mut c_void)->u32{
     if data.is_null(){return 0;}
     let progress=&mut *data.cast::<crate::dialog::CopyProgress>();
     if progress.update(total.max(0)as u64,done.max(0)as u64){0}else{1}
 }
 fn copy_temp(h:H,source:&Path,temp:&Path,size:u64)->std::io::Result<()>{unsafe{
+    if let Some(control)=transfer_control(){
+        if !control.wait(){return Err(std::io::Error::from_raw_os_error(1223));}
+        {let mut p=control.progress.lock().unwrap();p.name=source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();p.total=size;p.done=0;p.speed=0.0;}
+        let mut state=QueueCopy{control,last:std::time::Instant::now(),last_bytes:0};
+        let rc=CopyFileExW(pathw(source).as_ptr(),pathw(temp).as_ptr(),Some(queued_copy_callback),(&mut state as *mut QueueCopy).cast(),null_mut(),1);
+        return if rc==0{Err(std::io::Error::last_os_error())}else{Ok(())};
+    }
     let mut progress=crate::dialog::CopyProgress::new(h,source,size);
     let (cb,data)=match progress.as_mut(){Some(p)=>(Some(copy_callback as unsafe extern "system" fn(i64,i64,i64,i64,u32,u32,H,H,*mut c_void)->u32),(p as *mut crate::dialog::CopyProgress).cast()),None=>(None,null_mut())};
     let rc=CopyFileExW(pathw(source).as_ptr(),pathw(temp).as_ptr(),cb,data,null_mut(),1);
@@ -117,7 +182,7 @@ fn staged_replace(h:H,source:&Path,target:&Path,from:FileSnapshot,to:FileSnapsho
         if !matches!(e.raw_os_error(),Some(80|183)){let _=std::fs::remove_file(&temp);}
         return Err(copy_error(e));
     }
-    let result=verify_replacement(source,target,from,to).and_then(|()|win_move(&temp,target,true).map_err(|e|format!("Cannot replace destination: {e}")));
+    let result=transfer_checkpoint().and_then(|()|verify_replacement(source,target,from,to)).and_then(|()|win_move(&temp,target,true).map_err(|e|format!("Cannot replace destination: {e}")));
     if let Err(e)=result{let _=std::fs::remove_file(&temp);return Err(e);}
     if moving {
         if file_snapshot(source)!=Some(from){return Err("Destination copied; source changed and was not removed.".into());}
@@ -126,6 +191,7 @@ fn staged_replace(h:H,source:&Path,target:&Path,from:FileSnapshot,to:FileSnapsho
     Ok(())
 }
 fn replace_regular(h:H,source:&Path,target:&Path,from:FileSnapshot,to:FileSnapshot,moving:bool)->Result<(),String>{
+    transfer_checkpoint()?;
     verify_replacement(source,target,from,to)?;
     if moving {
         match win_move(source,target,true){
@@ -186,6 +252,7 @@ fn copy_new_regular(h:H,source:&Path,target:&Path,moving:bool)->Result<(),String
         if !matches!(e.raw_os_error(),Some(80|183)){let _=std::fs::remove_file(&temp);}
         return Err(copy_error(e));
     }
+    if let Err(e)=transfer_checkpoint(){let _=std::fs::remove_file(&temp);return Err(e);}
     if file_snapshot(source)!=Some(from){let _=std::fs::remove_file(&temp);return Err("Source changed during copy; destination not published.".into());}
     if let Err(e)=win_move(&temp,target,false){let _=std::fs::remove_file(&temp);return Err(format!("Cannot publish copied file: {e}"));}
     if moving{
@@ -236,6 +303,8 @@ fn same_item(a:&Path,b:&Path)->Result<bool,String>{
     Ok(a_resolved==b_resolved||same_identity(a,b))
 }
 unsafe fn transfer_item(h:H,source:&Path,target:&Path,moving:bool,depth:usize,policy:&mut ConflictPolicy<'_>)->Result<TransferResult,String>{
+    transfer_checkpoint()?;
+    if let Some(c)=transfer_control(){let mut p=c.progress.lock().unwrap();p.name=source.file_name().unwrap_or(source.as_os_str()).to_string_lossy().into_owned();p.total=0;p.done=0;p.speed=0.0;}
     if depth>128||!valid_shell_path(source)||!valid_shell_path(target){return Err("Transfer exceeds supported directory depth or path length.".into());}
     let meta=plain_metadata(source)?;
     if !meta.is_dir()&&!meta.is_file(){return Err("Unsupported filesystem item.".into());}
@@ -259,7 +328,9 @@ unsafe fn transfer_item(h:H,source:&Path,target:&Path,moving:bool,depth:usize,po
             ConflictKind::TypeMismatch=>format!("A file and a folder have the same name. Keep both creates a new name; neither item will be replaced.\n\nIncoming: {}\n\nExisting: {}",source.display(),target.display()),
             ConflictKind::File=>format!("A file with this name already exists.\n\nIncoming: {} bytes · {}\n{}\n\nExisting: {} bytes · {}\n{}",meta.len(),date(meta.modified().ok()),source.display(),m.len(),date(m.modified().ok()),target.display()),
         };
-        match policy.choose(kind,&message){
+        let choice=policy.choose(kind,&message);
+        transfer_checkpoint()?;
+        match choice{
             ConflictChoice::Cancel=>return Ok(TransferResult::Canceled),
             ConflictChoice::Skip=>return Ok(TransferResult::Skipped),
             ConflictChoice::KeepBoth=>{
@@ -303,6 +374,7 @@ unsafe fn transfer_item(h:H,source:&Path,target:&Path,moving:bool,depth:usize,po
         }
         // Never recursively delete the source. Only remove empty folders after
         // all children have moved, leaving skipped/canceled source files intact.
+        transfer_checkpoint()?;
         if moving&&result==TransferResult::Done{std::fs::remove_dir(source).map_err(|e|format!("Files moved; source folder retained: {e}"))?;}
         return Ok(result);
     }
@@ -319,10 +391,12 @@ pub unsafe fn shell_transfer(h:H,paths:&[PathBuf],dest:&Path,moving:bool)->Resul
 unsafe fn shell_transfer_with(h:H,paths:&[PathBuf],dest:&Path,moving:bool,resolver:&mut dyn FnMut(ConflictKind,&str)->ConflictDecision)->Result<bool,String>{
     if paths.iter().any(|p|!valid_shell_path(p))||!valid_shell_path(dest){return Err("This version does not modify long, wildcard or relative paths.".into());}
     if !plain_metadata(dest)?.is_dir(){return Err("Destination is not a regular folder.".into());}
-    for source in paths{validate_transfer(source,dest)?;}
+    for source in paths{transfer_checkpoint()?;validate_transfer(source,dest)?;}
     let mut policy=ConflictPolicy{remembered:[None;5],resolver};
     let mut complete=true;
-    for source in paths{
+    for (index,source) in paths.iter().enumerate(){
+        transfer_checkpoint()?;
+        if let Some(c)=transfer_control(){let mut p=c.progress.lock().unwrap();p.item=index+1;p.items=paths.len();}
         let target=dest.join(source.file_name().ok_or("Missing file name.")?);
         match transfer_item(h,source,&target,moving,0,&mut policy)?{
             TransferResult::Done=>{},TransferResult::Skipped=>complete=false,TransferResult::Canceled=>return Ok(false),
@@ -340,6 +414,15 @@ unsafe fn shell_transfer_with(h:H,paths:&[PathBuf],dest:&Path,moving:bool,resolv
     }
     fn decision(choice:ConflictChoice,apply_all:bool)->ConflictDecision{ConflictDecision{choice,apply_all}}
     fn run(paths:&[PathBuf],dest:&Path,moving:bool,f:&mut dyn FnMut(ConflictKind,&str)->ConflictDecision)->Result<bool,String>{unsafe{shell_transfer_with(0,paths,dest,moving,f)}}
+    #[test] fn queued_copy_and_cancel_preserve_files(){
+        let tmp=root();let src=tmp.0.join("src");let dst=tmp.0.join("dst");std::fs::create_dir(&src).unwrap();std::fs::create_dir(&dst).unwrap();
+        let f=src.join("a.txt");std::fs::write(&f,b"new").unwrap();
+        let c=std::sync::Arc::new(TransferControl::new());
+        assert!(queued_transfer(std::slice::from_ref(&f),&dst,false,c.clone(),&mut |_,_|panic!("unexpected conflict")).unwrap());
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(),b"new");assert!(f.exists());
+        c.cancel();assert!(queued_transfer(std::slice::from_ref(&f),&dst,true,c,&mut |_,_|panic!("canceled before conflict")).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(),b"new");assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(),b"new");
+    }
     #[test] fn same_file_and_directory_keep_both_and_overlap_rejected(){
         let tmp=root();let root=&tmp.0;let src=root.join("src");let child=src.join("child");let dst=root.join("dst");let dst2=root.join("dst2");
         std::fs::create_dir_all(&child).unwrap();std::fs::create_dir(&dst).unwrap();std::fs::create_dir(&dst2).unwrap();

@@ -80,7 +80,7 @@ unsafe fn select_video_only(item:*mut c_void)->i32{
 }
 const SURFACE_TIMER:usize=0xA611;
 const CURSOR_IDLE:std::time::Duration=std::time::Duration::from_secs(2);
-struct SurfaceState{owner:H,bmp:H,full_video:bool,child:Cell<H>,timeline:Cell<H>,token:Cell<usize>,clock:Cell<(i64,i64)>,show_bar:Cell<bool>,hide_cursor:Cell<bool>,last:Cell<Option<Point>>,moved:Cell<std::time::Instant>,font:H}
+struct SurfaceState{owner:H,bmp:H,full_video:bool,child:Cell<H>,timeline:Cell<H>,token:Cell<usize>,clock:Cell<(i64,i64)>,seek_preview:Cell<Option<i64>>,show_bar:Cell<bool>,hide_cursor:Cell<bool>,last:Cell<Option<Point>>,moved:Cell<std::time::Instant>,font:H}
 pub struct Surface{hwnd:H,data:Box<SurfaceState>,rect:Cell<Option<(i32,i32,i32,i32)>>}
 fn seek_fraction(x:i32,left:i32,width:i32,duration:i64)->Option<i64>{if width<=0||duration<=0{return None;}let offset=(x as i64-left as i64).clamp(0,width as i64);Some(((duration as i128*offset as i128)/width as i128).min(duration.saturating_sub(1) as i128)as i64)}
 fn clock_label(t:i64)->String{let s=t.max(0)/10_000_000;format!("{:02}:{:02}",s/60,s%60)}
@@ -93,15 +93,15 @@ unsafe fn surface_tick(h:H,s:&SurfaceState){
  let now=std::time::Instant::now();let changed=over&&s.last.get().map_or(true,|p|p.x!=pt.x||p.y!=pt.y);
  if changed{s.last.set(Some(pt));s.moved.set(now);}else if !over{s.last.set(None);}
  let mut r=Rect::default();GetClientRect(h,&mut r);if over{ScreenToClient(h,&mut pt);}
- let show=over&&pt.y>=r.bottom-timeline_height(h);if show!=s.show_bar.replace(show){layout_timeline(h,s);}
+ let show=(over&&pt.y>=r.bottom-timeline_height(h))||(s.timeline.get()!=0&&GetCapture()==s.timeline.get());if show!=s.show_bar.replace(show){layout_timeline(h,s);}
  let hide=over&&!show&&now.saturating_duration_since(s.moved.get())>=CURSOR_IDLE;let was=s.hide_cursor.replace(hide);
  if over&&(changed||hide!=was){SetCursor(if hide{0}else{LoadCursorW(0,32512usize as *const u16)});}
  if show&&s.token.get()!=0{PostMessageW(s.owner,WM_VIDEO_UI_TICK,s.token.get(),0);}
 }
 unsafe extern "system" fn timeline_wnd(h:H,m:u32,w:W,l:L)->L{let Some(s)=surface_state(GetParent(h))else{return DefWindowProcW(h,m,w,l);};match m{
  0x14=>1,0x21=>3,0x20=>{SetCursor(LoadCursorW(0,32649usize as *const u16));1},
- 0xf=>{let mut ps:Paint=std::mem::zeroed();let dc=BeginPaint(h,&mut ps);let mut r=Rect::default();GetClientRect(h,&mut r);fill(dc,r,0x0e0e0e);let u=|n:i32|(n*GetDpiForWindow(h).max(96)as i32+48)/96;let (pos,dur)=s.clock.get();let track=Rect::new(u(14),u(8),(r.w()-u(28)).max(0),u(4).max(2));fill(dc,track,0x3c3c3c);let frac=if dur>0{(pos as f64/dur as f64).clamp(0.,1.)}else{0.};fill(dc,Rect::new(track.left,track.top,(track.w()as f64*frac)as i32,track.h()),0x67e8f9);let old=if s.font!=0{SelectObject(dc,s.font)}else{0};SetBkMode(dc,1);let rr=Rect::new(u(14),u(14),(r.w()-u(28)).max(0),u(25));text(dc,&clock_label(pos),rr,0xe6e6e6,0x24);text(dc,&clock_label(dur),rr,0xe6e6e6,0x26);if old!=0{SelectObject(dc,old);}EndPaint(h,&ps);0},
- 0x201=>{let mut r=Rect::default();GetClientRect(h,&mut r);let pad=(14*GetDpiForWindow(h).max(96)as i32+48)/96;let (_,d)=s.clock.get();if let Some(t)=seek_fraction(point(l).x,pad,r.w()-2*pad,d){PostMessageW(s.owner,WM_VIDEO_UI_SEEK,s.token.get(),t as isize);}0},_=>DefWindowProcW(h,m,w,l)}}
+ 0xf=>{let mut ps:Paint=std::mem::zeroed();let dc=BeginPaint(h,&mut ps);let mut r=Rect::default();GetClientRect(h,&mut r);fill(dc,r,0x0e0e0e);let u=|n:i32|(n*GetDpiForWindow(h).max(96)as i32+48)/96;let (pos,dur)=s.clock.get();let pos=s.seek_preview.get().unwrap_or(pos);let track=Rect::new(u(14),u(8),(r.w()-u(28)).max(0),u(4).max(2));fill(dc,track,0x3c3c3c);let frac=if dur>0{(pos as f64/dur as f64).clamp(0.,1.)}else{0.};fill(dc,Rect::new(track.left,track.top,(track.w()as f64*frac)as i32,track.h()),0x67e8f9);let old=if s.font!=0{SelectObject(dc,s.font)}else{0};SetBkMode(dc,1);let rr=Rect::new(u(14),u(14),(r.w()-u(28)).max(0),u(25));text(dc,&clock_label(pos),rr,0xe6e6e6,0x24);text(dc,&clock_label(dur),rr,0xe6e6e6,0x26);if old!=0{SelectObject(dc,old);}EndPaint(h,&ps);0},
+ 0x201|0x200|0x202 if m==0x201||GetCapture()==h=>{if m==0x201{SetCapture(h);}let mut r=Rect::default();GetClientRect(h,&mut r);let pad=(14*GetDpiForWindow(h).max(96)as i32+48)/96;let (_,d)=s.clock.get();let target=seek_fraction(point(l).x,pad,r.w()-2*pad,d);if m==0x202{s.seek_preview.set(None);ReleaseCapture();if let Some(t)=target{PostMessageW(s.owner,WM_VIDEO_UI_SEEK,s.token.get(),t as isize);}}else{s.seek_preview.set(target);}InvalidateRect(h,null(),0);0},0x215|0x1f=>{s.seek_preview.set(None);InvalidateRect(h,null(),0);0},_=>DefWindowProcW(h,m,w,l)}}
 unsafe extern "system" fn surface_wnd(h:H,m:u32,w:W,l:L)->L{let Some(s)=surface_state(h)else{return DefWindowProcW(h,m,w,l);};match m{
  0x14=>1,0x21=>3,0x84 if !s.full_video=>-1,
  0x20=>{SetCursor(if s.hide_cursor.get(){0}else{LoadCursorW(0,32512usize as *const u16)});1},
@@ -112,7 +112,7 @@ impl Surface{
  pub unsafe fn new(owner:H,inst:H,bmp:H,full_video:bool)->Result<Self,String>{
   let class=wide("AuroraOpaqueMediaSurface");let wc=WndClass{style:0,proc:Some(surface_wnd),cls_extra:0,wnd_extra:0,instance:inst,icon:0,cursor:0,background:0,menu:null(),name:class.as_ptr()};RegisterClassW(&wc);
   let h=CreateWindowExW(0x08000080,class.as_ptr(),wide("").as_ptr(),0x82000000,0,0,1,1,owner,0,inst,null_mut());if h==0{return Err("Cannot create opaque media surface".into());}
-  let font=if full_video{choose_font(GetDpiForWindow(owner).max(96)as i32)}else{0};let data=Box::new(SurfaceState{owner,bmp,full_video,child:Cell::new(0),timeline:Cell::new(0),token:Cell::new(0),clock:Cell::new((0,0)),show_bar:Cell::new(false),hide_cursor:Cell::new(false),last:Cell::new(None),moved:Cell::new(std::time::Instant::now()),font});
+  let font=if full_video{choose_font(GetDpiForWindow(owner).max(96)as i32)}else{0};let data=Box::new(SurfaceState{owner,bmp,full_video,child:Cell::new(0),timeline:Cell::new(0),token:Cell::new(0),clock:Cell::new((0,0)),seek_preview:Cell::new(None),show_bar:Cell::new(false),hide_cursor:Cell::new(false),last:Cell::new(None),moved:Cell::new(std::time::Instant::now()),font});
   SetWindowLongPtrW(h,-21,(&*data as *const SurfaceState)as isize);let out=Self{hwnd:h,data,rect:Cell::new(None)};
   if full_video{let class=wide("AuroraVideoTimeline");let wc=WndClass{style:0,proc:Some(timeline_wnd),cls_extra:0,wnd_extra:0,instance:inst,icon:0,cursor:0,background:0,menu:null(),name:class.as_ptr()};RegisterClassW(&wc);let bar=CreateWindowExW(0,class.as_ptr(),wide("").as_ptr(),0x40000000,0,0,1,1,h,0,inst,null_mut());if bar==0{return Err("Cannot create video timeline".into());}out.data.timeline.set(bar);if SetTimer(h,SURFACE_TIMER,100,0)==0{return Err("Cannot start video controls timer".into());}}
   Ok(out)

@@ -1,4 +1,26 @@
-# Aurora Explorer — 0.7.3
+# Aurora Explorer 0.8.0
+
+## What's new in 0.8.0
+
+- Responsive asynchronous folder navigation and live folder notifications.
+- Masonry and grid gallery, Small default size, media scrubbing and disk-backed thumbnail/frame cache (384 MiB target).
+- Dark file dialogs, conflict handling, background copy/move/ZIP queue and interactive scrollbars.
+- Recursive search with name, extension, type and size filters; results stream during traversal.
+- Media Properties with video/audio metadata, basic EXIF and uncompressed ComfyUI PNG metadata.
+- Independent background radio, gallery file operations and resource-management improvements.
+
+### Additional shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+G / Alt+G | Gallery |
+| Ctrl+Enter | Properties |
+| Ctrl+Shift+F | Recursive search |
+| Ctrl+F | Current-folder filter |
+| Ctrl+Shift+J | File operations queue |
+| gg | Scroll to top in supported views |
+
+FFmpeg and FFprobe on PATH are optional for video scrubbing and extended media inspection. Recursive search is not indexed and is capped at 5000 results. ZIP cancellation is supported; ZIP pause is not. Copy ETA is for the current file. Long-duration resource retention testing is deferred; short idle and active-use checks were completed on the developer's PC.
 
 Native Rust file manager for Windows x64 with tabs, split panes, archive browsing, gallery, music player, WASAPI playback, EQ, SMTC and internet radio. Independent of Aurora WM and Zen Browser.
 

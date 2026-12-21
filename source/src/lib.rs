@@ -1,7 +1,7 @@
 //! Platform-independent file list and selection model.
 pub mod archive;
 use std::{collections::{BTreeSet,HashSet}, fs, io, path::{Path, PathBuf}, time::SystemTime};
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry { pub path: PathBuf, pub name: String, pub dir: bool, pub kind: String, pub bytes: u64, pub modified: Option<SystemTime>, pub hidden: bool }
 impl Entry {
     pub fn read(path: PathBuf) -> io::Result<Self> {
@@ -35,12 +35,52 @@ impl Entry {
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Column { Name, Kind, Size, Modified }
+fn next_listing_revision()->u64{static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)}
 #[derive(Clone)]
-pub struct Pane { pub path: PathBuf, pub archived: bool, pub entries: Vec<Entry>, pub selection: BTreeSet<usize>, pub cursor: Option<usize>, pub anchor: Option<usize>, pub scroll: usize, pub column: Column, pub descending: bool, pub folders_first: bool, pub back: Vec<PathBuf>, pub forward: Vec<PathBuf>, pub error: String, pub filter: String, unfiltered: Option<Vec<Entry>> }
+pub struct Pane { pub path: PathBuf, pub archived: bool, pub entries: Vec<Entry>, pub selection: BTreeSet<usize>, pub cursor: Option<usize>, pub anchor: Option<usize>, pub scroll: usize, pub column: Column, pub descending: bool, pub folders_first: bool, pub back: Vec<PathBuf>, pub forward: Vec<PathBuf>, pub error: String, pub filter: String, unfiltered: Option<Vec<Entry>>, listing_revision:u64 }
 impl Pane {
-    pub fn new(path: PathBuf) -> Self { let mut p = Self {path,archived:false,entries:vec![],selection:BTreeSet::new(),cursor:None,anchor:None,scroll:0,column:Column::Modified,descending:true,folders_first:true,back:vec![],forward:vec![],error:String::new(),filter:String::new(),unfiltered:None}; if let Err(e)=p.refresh(){p.error=e.to_string();} p }
+    pub fn empty(path:PathBuf)->Self{Self{path,archived:false,entries:vec![],selection:BTreeSet::new(),cursor:None,anchor:None,scroll:0,column:Column::Modified,descending:true,folders_first:true,back:vec![],forward:vec![],error:String::new(),filter:String::new(),unfiltered:None,listing_revision:next_listing_revision()}}
+    /// Changes whenever the model replaces or reorders the visible listing.
+    pub fn listing_revision(&self)->u64{self.listing_revision}
+    pub fn new(path:PathBuf)->Self{let mut p=Self::empty(path);if let Err(e)=p.refresh(){p.error=e.to_string();}p}
+    /// Enumerate, filter and sort on the caller's worker thread.
+    pub fn load_snapshot(path:PathBuf,column:Column,descending:bool,folders:bool,filter:String)->io::Result<Self>{
+        let entries=Self::load(&path)?;let archived=!path.is_dir();let mut p=Self::empty(path);
+        p.archived=archived;p.column=column;p.descending=descending;p.folders_first=folders;p.filter=filter;
+        p.replace_entries(entries);p.sort_inner();Ok(p)
+    }
+    /// Commit a worker snapshot on the UI thread. Selection and the top row are
+    /// recovered by path, never by an index from a previous listing.
+    pub fn apply_snapshot(&mut self,mut loaded:Self,refresh:bool,history:Option<bool>)->bool{
+        if refresh&&self.path!=loaded.path{return false;}
+        let (column,descending,filter)=if refresh{(self.column,self.descending,self.filter.clone())}else{(Column::Modified,true,String::new())};
+        if loaded.column!=column||loaded.descending!=descending||loaded.folders_first!=self.folders_first||loaded.filter!=filter{
+            let raw=loaded.unfiltered.take().unwrap_or_else(||std::mem::take(&mut loaded.entries));
+            loaded.column=column;loaded.descending=descending;loaded.folders_first=self.folders_first;loaded.filter=filter;
+            loaded.replace_entries(raw);loaded.sort_inner();
+        }
+        if refresh{
+            if self.entries==loaded.entries&&self.unfiltered==loaded.unfiltered&&self.archived==loaded.archived&&self.error.is_empty(){return false;}
+            let selected=self.selected();let cursor=self.current().map(|e|e.path.clone());
+            let anchor=self.anchor.and_then(|i|self.entries.get(i)).map(|e|e.path.clone());
+            let top=if self.scroll>0{self.entries.get(self.scroll).map(|e|e.path.clone())}else{None};
+            self.entries=loaded.entries;self.unfiltered=loaded.unfiltered;self.archived=loaded.archived;
+            self.selection=restore_selection(&self.entries,&selected);
+            self.cursor=cursor.and_then(|p|self.entries.iter().position(|e|e.path==p));
+            self.anchor=anchor.and_then(|p|self.entries.iter().position(|e|e.path==p)).or(self.cursor);
+            self.scroll=top.and_then(|p|self.entries.iter().position(|e|e.path==p)).unwrap_or(self.scroll).min(self.entries.len().saturating_sub(1));
+        }else{
+            if let Some(back)=history{
+                let stack=if back{&self.back}else{&self.forward};if stack.last()!=Some(&loaded.path){return false;}
+                if back{self.back.pop();self.forward.push(self.path.clone());}else{self.forward.pop();self.back.push(self.path.clone());}
+            }else if self.path!=loaded.path{self.back.push(self.path.clone());self.forward.clear();}
+            self.path=loaded.path;self.archived=loaded.archived;self.column=loaded.column;self.descending=loaded.descending;self.filter=loaded.filter;
+            self.entries=loaded.entries;self.unfiltered=loaded.unfiltered;self.reset_selection();
+        }
+        self.listing_revision=next_listing_revision();self.error.clear();true
+    }
     fn load(path:&Path)->io::Result<Vec<Entry>> { if archive::location(path).is_some(){return archive::list(path);} Ok(fs::read_dir(path)?.filter_map(Result::ok).filter_map(|x|Entry::from_dir_entry(x).ok()).collect()) }
-    fn sort_inner(&mut self){ let c=self.column; let d=self.descending; let folders_first=self.folders_first;
+    fn sort_inner(&mut self){ self.listing_revision=next_listing_revision();let c=self.column; let d=self.descending; let folders_first=self.folders_first;
         if c==Column::Name {
             // Sort indices with one folded key per entry, then reorder in-place.
             // sort_by_cached_key preserves stable ordering for identical keys.
@@ -378,3 +418,15 @@ pub fn independent_resize(mut widths:[i32;4],boundary:usize,delta:i32,dpi:i32)->
         }
     }
 }
+
+#[cfg(test)]mod async_listing_tests{
+use super::*;
+fn entry(n:&str)->Entry{Entry{path:PathBuf::from(n),name:n.into(),dir:false,kind:"File".into(),bytes:1,modified:None,hidden:false}}
+fn listing(names:&[&str])->Pane{let mut p=Pane::empty(PathBuf::from("root"));p.column=Column::Name;p.descending=false;p.entries=names.iter().map(|n|entry(n)).collect();p}
+#[test]fn refresh_restores_paths_and_top(){let mut p=listing(&["b","c","d"]);p.select(1,false,false);p.scroll=1;assert!(p.apply_snapshot(listing(&["a","b","c","d"]),true,None));assert_eq!(p.current().unwrap().name,"c");assert_eq!(p.scroll,2);assert_eq!(p.selected(),vec![PathBuf::from("c")]);assert!(!p.apply_snapshot(listing(&["a","b","c","d"]),true,None));}
+#[test]fn refresh_at_top_stays_at_top(){let mut p=listing(&["b"]);assert!(p.apply_snapshot(listing(&["a","b"]),true,None));assert_eq!(p.scroll,0);}
+#[test]fn changed_filter_during_load(){let mut p=listing(&["a","b"]);p.set_filter("b");assert!(p.apply_snapshot(listing(&["a","b","bb"]),true,None));assert_eq!(p.entries.iter().map(|e|e.name.as_str()).collect::<Vec<_>>(),vec!["b","bb"]);p.clear_filter();assert_eq!(p.entries.len(),3);}
+#[test]fn stale_history_is_not_committed(){let mut p=listing(&["a"]);let mut q=listing(&["b"]);q.path=PathBuf::from("other");assert!(!p.apply_snapshot(q,false,Some(true)));assert_eq!(p.path,PathBuf::from("root"));}
+}
+
+#[cfg(test)]mod release_audit_tests{use super::*;#[test]fn listing_revision_tracks_model_changes(){let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");let mut p=Pane::new(path.clone());let first=p.listing_revision();p.select(0,false,false);p.keep_visible(3);assert_eq!(p.listing_revision(),first);p.sort(Column::Name);let sorted=p.listing_revision();assert_ne!(first,sorted);p.set_filter(".png");let filtered=p.listing_revision();assert_ne!(sorted,filtered);p.clear_filter();assert_ne!(filtered,p.listing_revision());let before=p.listing_revision();let loaded=Pane::load_snapshot(path,p.column,p.descending,p.folders_first,p.filter.clone()).unwrap();assert!(!p.apply_snapshot(loaded,true,None));assert_eq!(p.listing_revision(),before);p.refresh().unwrap();assert_ne!(p.listing_revision(),before);}}
